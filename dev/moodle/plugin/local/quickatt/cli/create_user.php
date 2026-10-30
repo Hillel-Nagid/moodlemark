@@ -5,6 +5,7 @@ define('CLI_SCRIPT', true);
 
 require(__DIR__ . '/../../../config.php');
 require_once($CFG->libdir . '/clilib.php');
+require_once($CFG->dirroot . '/user/lib.php');
 
 list($options, $unrecognized) = cli_get_params([
     'email'     => null,
@@ -43,6 +44,6 @@ $user->confirmed   = 1;
 $user->mnethostid  = $CFG->mnet_localhost ?? 1;
 $user->emailstop   = 0;
 
-$id = user_create_user($user, false, false);
+$id = user_create_user($user, true, false);
 
 echo "CREATED {$username} {$id}\n";

@@ -29,9 +29,9 @@ type User struct {
 }
 
 type Moodle struct {
-	ID   int64
-	URL  string
-	Name string
+	ID   int64  `json:"id"`
+	URL  string `json:"url"`
+	Name string `json:"name"`
 }
 
 type Credential struct {

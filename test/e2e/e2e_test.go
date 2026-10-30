@@ -86,10 +86,6 @@ func TestMain(m *testing.M) {
 		fmt.Println("start server:", err)
 		os.Exit(1)
 	}
-	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
 
 	deadline := time.Now().Add(15 * time.Second)
 	for {
@@ -114,6 +110,9 @@ func TestMain(m *testing.M) {
 	}
 
 	code := m.Run()
+	_ = cmd.Process.Kill()
+	_, _ = cmd.Process.Wait()
+	os.RemoveAll(tmp)
 	os.Exit(code)
 }
 
