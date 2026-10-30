@@ -2,6 +2,7 @@ package att_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -505,6 +506,63 @@ func TestWarmUnknownMoodle(t *testing.T) {
 	h := newHarness(t)
 	if _, err := h.svc.Warm(context.Background(), h.user, "http://unknown.example.com"); err == nil {
 		t.Fatal("expected error for unknown moodle")
+	}
+}
+
+func TestWarmDefaultWarmsSingleMoodle(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	outcomes, urls, err := h.svc.WarmDefault(ctx, h.user)
+	if err != nil || len(outcomes) != 1 || len(urls) != 1 {
+		t.Fatalf("want one warmed moodle, got outcomes=%+v urls=%v err=%v", outcomes, urls, err)
+	}
+	if outcomes[0].Error != "" || outcomes[0].State == "" {
+		t.Errorf("moodle failed to warm: %+v", outcomes[0])
+	}
+	// A second warm must reuse the session, not re-login.
+	outcomes2, _, err := h.svc.WarmDefault(ctx, h.user)
+	if err != nil || len(outcomes2) != 1 || outcomes2[0].State != sessions.StateWarm {
+		t.Fatalf("second warm should reuse the session: %+v err=%v", outcomes2, err)
+	}
+
+	// A user with no credentials anywhere gets a clear error.
+	if _, err := h.st.CreateUser("empty@example.com", "hash"); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := h.st.UserByEmail("empty@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.svc.WarmDefault(ctx, empty); err == nil {
+		t.Fatal("expected error for credential-less user")
+	}
+}
+
+func TestWarmDefaultRequiresChoiceForMultipleMoodles(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	// A second fake Moodle with its own credential.
+	fake2 := newFakeMoodle()
+	srv2 := httptest.NewServer(fake2.handler())
+	fake2.base = srv2.URL
+	t.Cleanup(srv2.Close)
+	m2, err := h.st.UpsertMoodle(srv2.URL, "Second Moodle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, _ := store.Encrypt(h.key, []byte("Passw0rd!"))
+	if err := h.st.UpsertCredential(m2.ID, h.user.ID, "student@example.com", enc); err != nil {
+		t.Fatal(err)
+	}
+
+	_, urls, err := h.svc.WarmDefault(ctx, h.user)
+	if !errors.Is(err, att.ErrChoiceRequired) {
+		t.Fatalf("want ErrChoiceRequired, got %v", err)
+	}
+	if len(urls) != 2 {
+		t.Fatalf("want both moodle urls in the choice list, got %v", urls)
 	}
 }
 

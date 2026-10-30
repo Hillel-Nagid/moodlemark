@@ -42,6 +42,8 @@ POST /api/moodles            {"url","name"}                  -> moodle (url is c
 POST /api/moodles/{id}/credentials {"moodle_email","moodle_password"}
 GET  /api/moodles/{id}/credentials                          -> metadata only
 POST /api/warm               {"moodle_url"}                   -> warm session info
+                                                               (omit moodle_url: warms your only registered Moodle;
+                                                                409 + list when several are registered)
 POST /api/attendance/mark    {"link"}                        -> SSE stream
 GET  /healthz
 ```
@@ -80,9 +82,16 @@ run. The connection closes after the `result` event.
   finishes inside the link's TTL). Every streamed step updates a live
   notification, and the final outcome — *Attendance confirmed* / *window
   timed out* / *not marked* — arrives as a high-priority notification.
-- **Login + warm**: configure the server URL and log in with your
-  email+password; the *Warm now* button pre-authenticates your Moodle
-  session before class. You can also paste a link and mark manually.
+- **Server login vs Moodle registration — two separate things**: the top
+  card logs you into the moodlemark *server* (its own account). Your Moodle
+  sites and their email+password credentials are registered in the *Your
+  Moodles* card, straight from the phone (*Add Moodle / update
+  credentials*).
+- **Warm with selection**: the *Your Moodles* card lists every Moodle you
+  have credentials for as radio buttons. With one Moodle it is selected
+  automatically; with several you pick the one to warm, and the choice is
+  remembered. *Warm selected session* pre-authenticates it before class.
+  You can also paste a link and mark manually.
 
 Build (Android SDK 34, JDK 17+, Gradle wrapper included):
 
@@ -93,8 +102,9 @@ cd android
 ```
 
 On the phone: enter the server URL (the machine running moodlemark,
-reachable from the phone, e.g. `http://192.168.1.20:9623`), log in, warm,
-and share QR-scanned links to the app.
+reachable from the phone, e.g. `http://192.168.1.20:9623`), log in with
+your server account, register your Moodle + its credentials in the *Your
+Moodles* card, warm, and share QR-scanned links to the app.
 
 ## Run
 

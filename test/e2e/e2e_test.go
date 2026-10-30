@@ -560,3 +560,54 @@ func TestE2E_WarmRouteIsIdempotentAndFast(t *testing.T) {
 		t.Errorf("second warm took %s; session freshness check should be near-instant", dur)
 	}
 }
+
+// TestE2E_WarmDefaultPicksSingleMoodle: omitting moodle_url warms the only
+// registered Moodle.
+func TestE2E_WarmDefaultPicksSingleMoodle(t *testing.T) {
+	tok := registerAndLogin(t, "warmall-owner@example.com")
+	moodleID := ensureMoodle(t, tok)
+	putCredential(t, tok, moodleID, "student1@example.com", "Passw0rd!")
+
+	code, out := apiCall(t, "POST", "/api/warm", tok, map[string]string{})
+	if code != http.StatusOK {
+		t.Fatalf("warm-default: %d %s", code, out)
+	}
+	m := mustJSON(t, out)
+	warmed, ok := m["warmed"].([]any)
+	if !ok || len(warmed) != 1 {
+		t.Fatalf("expected one warmed moodle, got %v", m)
+	}
+	o := warmed[0].(map[string]any)
+	if o["state"] == nil || o["error"] != nil {
+		t.Fatalf("expected a successful warm outcome, got %v", o)
+	}
+	if o["moodle_url"] != moodleBase {
+		t.Fatalf("expected %s, got %v", moodleBase, o["moodle_url"])
+	}
+}
+
+// TestE2E_WarmDefaultRequiresChoice: with several registered Moodles the
+// server answers 409 with the list so the client can let the user pick.
+func TestE2E_WarmDefaultRequiresChoice(t *testing.T) {
+	tok := registerAndLogin(t, "choicy-owner@example.com")
+	moodleID := ensureMoodle(t, tok)
+	putCredential(t, tok, moodleID, "student1@example.com", "Passw0rd!")
+
+	code, out := apiCall(t, "POST", "/api/moodles", tok,
+		map[string]string{"url": "http://localhost:9399", "name": "Second Uni"})
+	if code != http.StatusCreated {
+		t.Fatalf("add second moodle: %d %s", code, out)
+	}
+	secondID := int64(mustJSON(t, out)["id"].(float64))
+	putCredential(t, tok, secondID, "student1@example.com", "Passw0rd!")
+
+	code, out = apiCall(t, "POST", "/api/warm", tok, map[string]string{})
+	if code != http.StatusConflict {
+		t.Fatalf("want 409 choice-required, got %d %s", code, out)
+	}
+	m := mustJSON(t, out)
+	moodles, _ := m["moodles"].([]any)
+	if len(moodles) != 2 {
+		t.Fatalf("want both moodles in the choice list, got %v", m)
+	}
+}

@@ -90,6 +90,66 @@ func (s *Service) Warm(ctx context.Context, u *store.User, moodleURL string) (*W
 	}, nil
 }
 
+// WarmOutcome is one Moodle's result of a warm request.
+type WarmOutcome struct {
+	MoodleURL      string `json:"moodle_url"`
+	State          string `json:"state,omitempty"`
+	LoginLatencyMS int64  `json:"login_latency_ms,omitempty"`
+	SessionAgeSec  int64  `json:"session_age_seconds,omitempty"`
+	PreparedLogin  bool   `json:"prepared_login"`
+	Error          string `json:"error,omitempty"`
+}
+
+// ErrChoiceRequired is returned when the user has credentials on several
+// Moodles and the request did not say which one to warm.
+var ErrChoiceRequired = errors.New("multiple moodles are registered for this user; moodle_url is required")
+
+// WarmDefault implements "warm my Moodle" without naming it: it warms the
+// user's only credential-bearing Moodle, and asks the client to choose when
+// several are registered. Returns the warmed outcome(s) and the choice list.
+func (s *Service) WarmDefault(ctx context.Context, u *store.User) ([]WarmOutcome, []string, error) {
+	urls, err := s.credentialMoodleURLs(u)
+	if err != nil {
+		return nil, nil, err
+	}
+	switch len(urls) {
+	case 0:
+		return nil, nil, errors.New("no moodle credentials are registered for this user")
+	case 1:
+	default:
+		return nil, urls, ErrChoiceRequired
+	}
+	out := make([]WarmOutcome, 0, len(urls))
+	for _, url := range urls {
+		o := WarmOutcome{MoodleURL: url}
+		info, err := s.Warm(ctx, u, url)
+		if err != nil {
+			o.Error = err.Error()
+		} else {
+			o.State = info.State
+			o.LoginLatencyMS = info.LoginLatencyMS
+			o.SessionAgeSec = info.SessionAgeSec
+			o.PreparedLogin = info.PreparedLogin
+		}
+		out = append(out, o)
+	}
+	return out, urls, nil
+}
+
+func (s *Service) credentialMoodleURLs(u *store.User) ([]string, error) {
+	ms, err := s.store.ListMoodles()
+	if err != nil {
+		return nil, err
+	}
+	var urls []string
+	for _, m := range ms {
+		if _, err := s.store.CredentialFor(m.ID, u.ID); err == nil {
+			urls = append(urls, m.URL)
+		}
+	}
+	return urls, nil
+}
+
 // Mark opens the attendance link with the warmest available session and
 // verifies the attendance was actually recorded.
 func (s *Service) Mark(ctx context.Context, u *store.User, link string, emit Emitter) Result {

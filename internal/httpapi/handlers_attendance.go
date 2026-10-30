@@ -18,16 +18,36 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 	var req struct {
 		MoodleURL string `json:"moodle_url"`
 	}
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if req.MoodleURL == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "moodle_url is required")
-		return
+	if r.ContentLength != 0 {
+		if !decodeJSON(w, r, &req) {
+			return
+		}
 	}
 	budget := 2*s.cfg.LoginTimeout + 10*time.Second
 	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
+
+	// No Moodle given: warm the only registered Moodle, or tell the client
+	// to pick one when several are registered.
+	if req.MoodleURL == "" {
+		outcomes, urls, err := s.att.WarmDefault(ctx, u)
+		switch {
+		case errors.Is(err, att.ErrChoiceRequired):
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": map[string]string{
+					"code":    "moodle_choice_required",
+					"message": "multiple moodles are registered; send moodle_url",
+				},
+				"moodles": urls,
+			})
+		case err != nil:
+			writeErr(w, http.StatusNotFound, "no_moodles", err.Error())
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"warmed": outcomes, "count": len(outcomes)})
+		}
+		return
+	}
+
 	info, err := s.att.Warm(ctx, u, req.MoodleURL)
 	if err != nil {
 		switch {

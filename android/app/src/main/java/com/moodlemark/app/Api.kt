@@ -52,7 +52,7 @@ object Api {
         }
     }
 
-    /** Warms the Moodle session; returns the parsed warm info. */
+    /** Warms the given Moodle session; returns the warm info. */
     fun warm(serverUrl: String, token: String, moodleUrl: String): JSONObject {
         val body = JSONObject().apply { put("moodle_url", moodleUrl) }
         val request = Request.Builder()
@@ -65,7 +65,62 @@ object Api {
             if (!resp.isSuccessful) {
                 throw ApiException(resp.code, errorMessage(text, "warm failed"))
             }
+            return org.json.JSONObject(text)
+        }
+    }
+
+    /** Lists the user's registered Moodles (with credential flag). */
+    fun listMoodles(serverUrl: String, token: String): org.json.JSONArray {
+        val request = Request.Builder()
+            .url("$serverUrl/api/moodles")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        client().newCall(request).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw ApiException(resp.code, errorMessage(text, "could not list moodles"))
+            }
+            return org.json.JSONArray(text)
+        }
+    }
+
+    /** Registers (or updates) a Moodle instance; returns it with its id. */
+    fun addMoodle(serverUrl: String, token: String, url: String, name: String): JSONObject {
+        val body = JSONObject().apply {
+            put("url", url)
+            put("name", name)
+        }
+        val request = Request.Builder()
+            .url("$serverUrl/api/moodles")
+            .header("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody(JSON))
+            .build()
+        client().newCall(request).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw ApiException(resp.code, errorMessage(text, "could not add moodle"))
+            }
             return JSONObject(text)
+        }
+    }
+
+    /** Stores the Moodle credentials for a registered Moodle id. */
+    fun putCredential(serverUrl: String, token: String, moodleId: Long, moodleEmail: String, moodlePassword: String) {
+        val body = JSONObject().apply {
+            put("moodle_email", moodleEmail)
+            put("moodle_password", moodlePassword)
+        }
+        val request = Request.Builder()
+            .url("$serverUrl/api/moodles/$moodleId/credentials")
+            .header("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody(JSON))
+            .build()
+        client().newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val text = resp.body?.string() ?: ""
+                throw ApiException(resp.code, errorMessage(text, "could not store credentials"))
+            }
         }
     }
 
