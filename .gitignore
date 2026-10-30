@@ -1,0 +1,8 @@
+agent-tools/
+terminals/
+*.db
+*.db-shm
+*.db-wal
+*.key
+/moodlemark
+/moodlemark-test
