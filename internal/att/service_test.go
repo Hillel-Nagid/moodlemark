@@ -84,6 +84,14 @@ func (f *fakeMoodle) dropAuthSessions() {
 	f.auth = map[string]time.Time{}
 }
 
+// dropAnonSessions invalidates the CSRF login tokens of pre-fetched anonymous
+// sessions, like Moodle's GC expiring session files.
+func (f *fakeMoodle) dropAnonSessions() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.anon = map[string]string{}
+}
+
 func (f *fakeMoodle) authed(r *http.Request) bool {
 	c, err := r.Cookie("FAKESID")
 	if err != nil {
@@ -271,9 +279,14 @@ type harness struct {
 	user  *store.User
 	moodl *store.Moodle
 	key   []byte
+	mgr   *sessions.Manager
 }
 
 func newHarness(t *testing.T) *harness {
+	return newHarnessFreshness(t, time.Hour)
+}
+
+func newHarnessFreshness(t *testing.T, freshness time.Duration) *harness {
 	t.Helper()
 	fake := newFakeMoodle()
 	srv := httptest.NewServer(fake.handler())
@@ -288,7 +301,7 @@ func newHarness(t *testing.T) *harness {
 	key, _ := store.LoadOrCreateKey(t.TempDir() + "/k.key")
 
 	cfg := config.Config{
-		SessionFreshness: time.Hour,
+		SessionFreshness: freshness,
 		MarkDeadline:     30 * time.Second,
 		LoginTimeout:     5 * time.Second,
 		OpenTimeout:      5 * time.Second,
@@ -311,9 +324,19 @@ func newHarness(t *testing.T) *harness {
 	if err := st.UpsertCredential(m.ID, uid, "student@example.com", enc); err != nil {
 		t.Fatal(err)
 	}
-	_ = uid
 
-	return &harness{svc: svc, st: st, fake: fake, srv: srv, user: user, moodl: m, key: key}
+	return &harness{svc: svc, st: st, fake: fake, srv: srv, user: user, moodl: m, key: key, mgr: mgr}
+}
+
+func (h *harness) waitPrepared(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !h.mgr.HasPrepared(h.srv.URL) {
+		if time.Now().After(deadline) {
+			t.Fatal("prepared login was not created by warm")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (h *harness) link(token string) string {
@@ -482,6 +505,39 @@ func TestWarmUnknownMoodle(t *testing.T) {
 	h := newHarness(t)
 	if _, err := h.svc.Warm(context.Background(), h.user, "http://unknown.example.com"); err == nil {
 		t.Fatal("expected error for unknown moodle")
+	}
+}
+
+// TestMarkRecoversFromStalePreparedLogin reproduces the real incident:
+// Moodle expires both the authenticated session and the pre-fetched
+// anonymous login session server-side; a naive client then misreads the
+// stale-token rejection as "bad credentials". The manager must fall back to
+// a fresh login and still mark the student.
+func TestMarkRecoversFromStalePreparedLogin(t *testing.T) {
+	h := newHarnessFreshness(t, 50*time.Millisecond)
+	ctx := context.Background()
+
+	if _, err := h.svc.Warm(ctx, h.user, h.srv.URL); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	h.waitPrepared(t)
+
+	// Everything server-side expires, then the warm entry goes stale.
+	h.fake.dropAuthSessions()
+	h.fake.dropAnonSessions()
+	time.Sleep(80 * time.Millisecond)
+
+	h.fake.addSession("tok-stale", "auto", 30*time.Second)
+	rec := &recorder{}
+	res := h.svc.Mark(ctx, h.user, h.link("tok-stale"), rec.emit)
+	if res.Status != att.StatusConfirmed {
+		t.Fatalf("want confirmed after stale-prepared recovery, got %+v; events %+v", res, rec.evs)
+	}
+	if _, ok := h.fake.markStatus("tok-stale", "student@example.com"); !ok {
+		t.Error("ground truth: student not marked")
+	}
+	if rec.hasMessage("rejected the stored credentials") {
+		t.Errorf("a stale login token must not be reported as bad credentials, events: %+v", rec.evs)
 	}
 }
 

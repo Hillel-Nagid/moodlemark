@@ -112,15 +112,15 @@ func (m *Manager) get(ctx context.Context, key Key, baseURL, email, password str
 }
 
 // login attempts a prepared (single round trip) login first, then falls back
-// to the standard two-round-trip login.
+// to the standard two-round-trip login. Moodle answers a stale login token
+// with the same "invalid login" page as genuinely bad credentials, so any
+// prepared-login failure must be retried with a fresh token before the
+// credentials are declared rejected.
 func (m *Manager) login(ctx context.Context, baseURL, email, password string) (*moodle.Session, time.Duration, error) {
 	if p := m.takePrepared(baseURL); p != nil {
 		sess, lat, err := m.client.LoginPrepared(ctx, p, email, password)
 		if err == nil {
 			return sess, lat, nil
-		}
-		if err == moodle.ErrBadCredentials {
-			return nil, 0, err
 		}
 		// Stale token or transient error: fall through to a fresh login.
 	}
