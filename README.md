@@ -68,6 +68,34 @@ data: {"status":"confirmed","marked":true,"method":"auto","total_ms":23}
 Keepalive comments (`: keepalive`) are sent every second while longer steps
 run. The connection closes after the `result` event.
 
+## Android client
+
+`android/` holds a native Kotlin app that pairs with the server:
+
+- **Share from any QR scanner**: scanner apps' *share* action sends the
+  scanned link straight to Moodlemark; the app extracts the URL and starts
+  marking immediately.
+- **Foreground service + notifications**: marking runs in a foreground
+  service (it survives the scanner being in front or the phone locking, and
+  finishes inside the link's TTL). Every streamed step updates a live
+  notification, and the final outcome — *Attendance confirmed* / *window
+  timed out* / *not marked* — arrives as a high-priority notification.
+- **Login + warm**: configure the server URL and log in with your
+  email+password; the *Warm now* button pre-authenticates your Moodle
+  session before class. You can also paste a link and mark manually.
+
+Build (Android SDK 34, JDK 17+, Gradle wrapper included):
+
+```bash
+cd android
+./gradlew assembleDebug          # app/build/outputs/apk/debug/app-debug.apk
+./gradlew testDebugUnitTest
+```
+
+On the phone: enter the server URL (the machine running moodlemark,
+reachable from the phone, e.g. `http://192.168.1.20:9623`), log in, warm,
+and share QR-scanned links to the app.
+
 ## Run
 
 ```bash

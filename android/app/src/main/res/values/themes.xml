@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Moodlemark" parent="Theme.Material3.DayNight">
+        <item name="colorPrimary">@color/md_primary</item>
+        <item name="colorSecondaryContainer">@color/md_primary_light</item>
+        <item name="android:statusBarColor">@color/md_primary</item>
+    </style>
+
+    <color name="md_primary">#0B57D0</color>
+    <color name="md_primary_light">#D3E3FD</color>
+    <color name="ok_green">#146C2E</color>
+    <color name="warn_amber">#B04500</color>
+    <color name="err_red">#B3261E</color>
+</resources>

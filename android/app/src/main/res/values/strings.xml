@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Moodlemark</string>
+    <string name="server_and_account">Server &amp; account</string>
+    <string name="server_url_hint">Server URL (e.g. http://192.168.1.20:9623)</string>
+    <string name="email_hint">Email</string>
+    <string name="password_hint">Password</string>
+    <string name="log_in">Log in</string>
+    <string name="log_out">Log out</string>
+    <string name="logged_in_as">Logged in as %1$s</string>
+    <string name="warm_card_title">Warm session</string>
+    <string name="warm_hint">Moodle URL (e.g. https://moodle.example.com)</string>
+    <string name="warm_now">Warm now</string>
+    <string name="warm_result_placeholder">Warm the Moodle session before class, so the link open is a single round trip.</string>
+    <string name="mark_card_title">Mark attendance</string>
+    <string name="link_hint">Attendance link (paste or share from a QR scanner)</string>
+    <string name="mark_now">Mark now</string>
+    <string name="share_hint">Tip: in your QR scanner, share the scanned link to Moodlemark and marking starts automatically.</string>
+    <string name="login_failed">Login failed: %1$s</string>
+    <string name="not_logged_in">Log in first</string>
+    <string name="link_required">Paste or share an attendance link first</string>
+    <string name="marking_started">Marking attendance…</string>
+    <string name="no_server_configured">Configure the server URL first</string>
+    <string name="notifications_needed">Allow notifications to see the marking result</string>
+    <string name="last_result">Last result: %1$s</string>
+    <string name="share_no_account">Log in first — the link was saved in the Mark field</string>
+    <color name="ic_launcher_background">#0B57D0</color>
+</resources>
