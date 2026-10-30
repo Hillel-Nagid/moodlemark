@@ -141,33 +141,36 @@ func (s *Session) do(ctx context.Context, method, rawurl string, form url.Values
 	}, nil
 }
 
-// IsLoginPage reports whether a response rendered Moodle's login form.
+// IsLoginPage reports whether a response rendered a login form. This covers
+// the classic Moodle login page and SSO IdP password pages on other hosts.
 func IsLoginPage(r *Response) bool {
 	if strings.Contains(r.FinalURL, "/login/index.php") {
 		return true
 	}
-	return loginTokenRe.MatchString(r.Body) && strings.Contains(r.Body, `type="password"`)
+	return strings.Contains(r.Body, `type="password"`)
 }
 
-// Login performs the standard Moodle login flow: fetch the login page to
-// obtain the CSRF logintoken, then POST email+password credentials.
+// Login performs the Moodle login: the standard logintoken form when the
+// site supports local accounts, or a redirect/form SSO chain (SAML etc.)
+// when the login URL leads to an IdP. The returned duration covers the
+// whole chain.
 func (s *Session) Login(ctx context.Context, email, password string) (time.Duration, error) {
+	start := time.Now()
 	loginURL := s.BaseURL + "/login/index.php"
 	page, err := s.Get(ctx, loginURL)
 	if err != nil {
 		return 0, fmt.Errorf("fetch login page: %w", err)
 	}
-	form := url.Values{}
-	if m := loginTokenRe.FindStringSubmatch(page.Body); m != nil {
-		form.Set("logintoken", m[1])
+	if loginTokenRe.MatchString(page.Body) && strings.Contains(page.Body, `type="password"`) {
+		if err := s.loginStandard(ctx, page, loginURL, email, password); err != nil {
+			return 0, err
+		}
+		return time.Since(start), nil
 	}
-	form.Set("username", email)
-	form.Set("password", password)
-	resp, err := s.do(ctx, http.MethodPost, loginURL, form, loginURL)
-	if err != nil {
-		return 0, fmt.Errorf("post credentials: %w", err)
+	if err := s.loginSSO(ctx, page, email, password); err != nil {
+		return 0, err
 	}
-	return resp.Latency, assertLoginOK(resp)
+	return time.Since(start), nil
 }
 
 func assertLoginOK(r *Response) error {

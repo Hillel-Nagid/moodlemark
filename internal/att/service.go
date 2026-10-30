@@ -247,6 +247,8 @@ func sessionErrMessage(err error) string {
 	switch {
 	case errors.Is(err, moodle.ErrBadCredentials):
 		return "moodle rejected the stored credentials"
+	case errors.Is(err, moodle.ErrNeedsOTP):
+		return "moodle login requires an OTP/MFA code; cannot log in with email+password only"
 	case errors.Is(err, moodle.ErrLoginFailed):
 		return "moodle login failed"
 	default:

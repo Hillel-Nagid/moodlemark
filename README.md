@@ -12,6 +12,12 @@ If the window says it timed out, it says so and stops. Every step is streamed
 to the requester over an SSE keep-alive connection, and the connection is
 closed as soon as the final result (success or give-up) is delivered.
 
+Login works on classic Moodle sites (logintoken form) and on sites that
+front the login with an SSO IdP (SAML/SimpleSAMLphp chains): the client
+posts the stored email+password to the IdP's credentials form and follows
+the hidden-field SAML relays back into Moodle — verified against a live
+university Moodle.
+
 ## Why it is fast
 
 | Trick | Effect |
