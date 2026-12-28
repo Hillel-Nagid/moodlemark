@@ -84,7 +84,7 @@ jobs:
       - name: Build Linux server binary
         id: build_go
         env:
-          DEPLOY_ARCH: ${{ vars.DEPLOY_ARCH || 'amd64' }}
+          DEPLOY_ARCH: ${{ vars.DEPLOY_ARCH || secrets.DEPLOY_ARCH || 'amd64' }}
         run: |
           set -euo pipefail
           case "$DEPLOY_ARCH" in
@@ -95,7 +95,7 @@ jobs:
               ;;
           esac
 
-          APP_VERSION="$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' android/app/build.gradle.kts | head -n 1)"
+          APP_VERSION="$(awk -F'"' '/versionName[[:space:]]*=/ { print $2; exit }' android/app/build.gradle.kts)"
           APP_VERSION="${APP_VERSION:-2.0.0}"
 
           mkdir -p dist
@@ -120,7 +120,61 @@ jobs:
             android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        id: setup_android
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK directory not found at ${SDK_ROOT}"
+            exit 1
+          fi
+
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          fi
+          if [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+            echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          fi
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager not found under ${ANDROID_HOME}/cmdline-tools"
+            exit 1
+          fi
+
+          COMPILE_SDK="$(awk -F= '/^[[:space:]]*compileSdk[[:space:]]*=/ { gsub(/[^0-9]/, "", $2); if ($2 != "") { print $2; exit } }' android/app/build.gradle.kts)"
+          COMPILE_SDK="${COMPILE_SDK:-34}"
+          BUILD_TOOLS_VERSION="${COMPILE_SDK}.0.0"
+
+          # Accept SDK licenses without pipefail aborting when `yes` exits on SIGPIPE.
+          set +o pipefail
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          set -o pipefail
+
+          packages=()
+          if [ ! -f "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}/android.jar" ]; then
+            packages+=("platforms;android-${COMPILE_SDK}")
+          fi
+          if [ ! -x "${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/apksigner" ]; then
+            packages+=("build-tools;${BUILD_TOOLS_VERSION}")
+          fi
+
+          if [ "${#packages[@]}" -gt 0 ]; then
+            echo "Installing Android SDK packages: ${packages[*]}"
+            set +o pipefail
+            yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "${packages[@]}"
+            set -o pipefail
+          else
+            echo "Required Android SDK packages already installed: platforms;android-${COMPILE_SDK}, build-tools;${BUILD_TOOLS_VERSION}"
+          fi
+
+          echo "build_tools_version=${BUILD_TOOLS_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Test and build signed Android release APK
         id: build_apk
@@ -129,12 +183,13 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BUILD_TOOLS_VERSION: ${{ steps.setup_android.outputs.build_tools_version }}
         run: |
           set -euo pipefail
           umask 077
 
           KEYSTORE_FILE="${RUNNER_TEMP}/moodlemark-release.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_FILE"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
           chmod 600 "$KEYSTORE_FILE"
 
           if [ ! -s "$KEYSTORE_FILE" ]; then
@@ -171,10 +226,16 @@ jobs:
           mkdir -p dist
           cp "$APK_SRC" dist/moodlemark-release.apk
 
-          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs dist/moodlemark-release.apk
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          APKSIGNER="${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION:-34.0.0}/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under ${SDK_ROOT}/build-tools"
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs dist/moodlemark-release.apk
 
           APK_SHA256="$(sha256sum dist/moodlemark-release.apk | awk '{print $1}')"
           if ! [[ "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
@@ -199,7 +260,7 @@ jobs:
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || vars.DEPLOY_PATH || '/opt/moodlemark' }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS || vars.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_ARCH: ${{ steps.build_go.outputs.deploy_arch }}
-          DATA_DIR: ${{ vars.DATA_DIR || '/var/lib/moodlemark' }}
+          DATA_DIR: ${{ vars.DATA_DIR || secrets.DATA_DIR || '/var/lib/moodlemark' }}
           PUBLIC_URL: ${{ vars.PUBLIC_URL || secrets.PUBLIC_URL }}
           SKIP_BUILD: "1"
           REQUIRE_APK: "1"
@@ -245,6 +306,7 @@ jobs:
           APK_SHA256: ${{ steps.build_apk.outputs.apk_sha256 }}
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || vars.DEPLOY_PATH || '/opt/moodlemark' }}
         run: |
+          set -euo pipefail
           {
             echo "### MoodleMark Deployed"
             echo ""
