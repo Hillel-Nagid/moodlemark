@@ -431,3 +431,83 @@ func TestRateLimitingOnAuth(t *testing.T) {
 		t.Fatal("expected 429 rate_limited after burst of auth requests")
 	}
 }
+
+func TestBrowserAuthSessionAndCookiePersistence(t *testing.T) {
+	srv, _ := newTestServer(t, true)
+	moodleSrv := newMockMoodle(t)
+
+	_, reg, _ := doJSON(t, srv, "POST", "/api/auth/register", "", map[string]string{
+		"email":    "huji@example.com",
+		"password": "Password123!",
+	})
+	token := reg["token"].(string)
+
+	// 1. Reject invalid browser cookies with browser_signin_required.
+	code, bad, _ := doJSON(t, srv, "POST", "/api/moodles", token, map[string]any{
+		"url":       moodleSrv.URL,
+		"name":      "HUJI Moodle",
+		"auth_mode": "browser",
+		"cookies": []map[string]any{
+			{"origin": moodleSrv.URL, "name": "MoodleSession", "value": "invalid-cookie"},
+		},
+	})
+	if code != http.StatusUnprocessableEntity || bad["code"] != att.CodeBrowserSignInRequired {
+		t.Fatalf("expected 422 browser_signin_required for invalid cookie, got %d %+v", code, bad)
+	}
+
+	// 2. Connect Moodle in browser mode with valid MoodleSession cookie (no password!).
+	code, created, _ := doJSON(t, srv, "POST", "/api/moodles", token, map[string]any{
+		"url":       moodleSrv.URL,
+		"name":      "HUJI Moodle",
+		"auth_mode": "browser",
+		"cookies": []map[string]any{
+			{"origin": moodleSrv.URL, "name": "MoodleSession", "value": "valid-sid"},
+		},
+	})
+	if code != http.StatusCreated || created["auth_mode"] != "browser" || created["session_state"] != "ready" || created["has_saved_session"] != true {
+		t.Fatalf("browser connect = %d %+v", code, created)
+	}
+	idStr := fmt.Sprintf("%.0f", created["id"].(float64))
+
+	// 3. Updating display name works without password.
+	code, upd, _ := doJSON(t, srv, "PUT", "/api/moodles/"+idStr, token, map[string]any{
+		"name": "HUJI 2026-27",
+	})
+	if code != http.StatusOK || upd["name"] != "HUJI 2026-27" || upd["auth_mode"] != "browser" {
+		t.Fatalf("update browser moodle name = %d %+v", code, upd)
+	}
+
+	// 4. Warm succeeds using live/persisted cookies.
+	code, warmResp, _ := doJSON(t, srv, "POST", "/api/warm", token, map[string]any{"moodle_id": created["id"]})
+	if code != http.StatusOK {
+		t.Fatalf("warm browser moodle = %d %+v", code, warmResp)
+	}
+	warmed := warmResp["warmed"].([]any)
+	if len(warmed) != 1 || warmed[0].(map[string]any)["session_state"] != "ready" {
+		t.Fatalf("expected ready browser session, got %+v", warmResp)
+	}
+
+	// 5. Revoking session clears persisted cookies, so warm returns browser_signin_required.
+	code, _, _ = doJSON(t, srv, "DELETE", "/api/moodles/"+idStr+"/session", token, nil)
+	if code != http.StatusNoContent {
+		t.Fatalf("revoke = %d", code)
+	}
+	code, warmAfterRevoke, _ := doJSON(t, srv, "POST", "/api/warm", token, map[string]any{"moodle_id": created["id"]})
+	if code != http.StatusOK {
+		t.Fatalf("warm after revoke = %d %+v", code, warmAfterRevoke)
+	}
+	w0 := warmAfterRevoke["warmed"].([]any)[0].(map[string]any)
+	if w0["code"] != att.CodeBrowserSignInRequired {
+		t.Fatalf("expected browser_signin_required after session clear, got %+v", w0)
+	}
+
+	// 6. Re-importing fresh browser cookies via POST /api/moodles/{id}/session restores ready state!
+	code, imported, _ := doJSON(t, srv, "POST", "/api/moodles/"+idStr+"/session", token, map[string]any{
+		"cookies": []map[string]any{
+			{"origin": moodleSrv.URL, "name": "MoodleSession", "value": "valid-sid"},
+		},
+	})
+	if code != http.StatusOK || imported["session_state"] != "ready" || imported["has_saved_session"] != true {
+		t.Fatalf("import session = %d %+v", code, imported)
+	}
+}

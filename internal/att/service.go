@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"time"
@@ -25,16 +26,18 @@ const (
 
 // Typed result / error codes shared with API clients.
 const (
-	CodeConfirmed           = "confirmed"
-	CodeAlreadyMarked       = "already_marked"
-	CodeWindowExpired       = "window_expired"
-	CodeBadCredentials      = "bad_credentials"
-	CodeMFARequired         = "mfa_required"
-	CodePasswordRequired    = "password_required"
-	CodeMoodleNotConfigured = "moodle_not_configured"
-	CodeMoodleUnreachable   = "moodle_unreachable"
-	CodeUnconfirmedPage     = "unconfirmed_page"
-	CodeInvalidLink         = "invalid_link"
+	CodeConfirmed             = "confirmed"
+	CodeAlreadyMarked         = "already_marked"
+	CodeWindowExpired         = "window_expired"
+	CodeBadCredentials        = "bad_credentials"
+	CodeMFARequired           = "mfa_required"
+	CodeCaptchaRequired       = "captcha_required"
+	CodeBrowserSignInRequired = "browser_signin_required"
+	CodePasswordRequired      = "password_required"
+	CodeMoodleNotConfigured   = "moodle_not_configured"
+	CodeMoodleUnreachable     = "moodle_unreachable"
+	CodeUnconfirmedPage       = "unconfirmed_page"
+	CodeInvalidLink           = "invalid_link"
 )
 
 // Marking methods.
@@ -66,14 +69,16 @@ type Result struct {
 // MoodleView is the user-scoped Moodle JSON representation enriched with live
 // session readiness.
 type MoodleView struct {
-	ID            int64  `json:"id"`
-	URL           string `json:"url"`
-	Name          string `json:"name"`
-	MoodleEmail   string `json:"moodle_email"`
-	SessionState  string `json:"session_state"` // ready|stale|none
-	WarmedAt      string `json:"warmed_at"`
-	LastError     string `json:"last_error"`
-	LastErrorCode string `json:"last_error_code"`
+	ID              int64  `json:"id"`
+	URL             string `json:"url"`
+	Name            string `json:"name"`
+	MoodleEmail     string `json:"moodle_email"`
+	AuthMode        string `json:"auth_mode"` // password|browser
+	HasSavedSession bool   `json:"has_saved_session"`
+	SessionState    string `json:"session_state"` // ready|stale|none
+	WarmedAt        string `json:"warmed_at"`
+	LastError       string `json:"last_error"`
+	LastErrorCode   string `json:"last_error_code"`
 }
 
 // WarmOutcome describes the result of warming one Moodle connection.
@@ -112,6 +117,7 @@ func (s *Service) ValidateTargetURL(rawURL string) error {
 func (s *Service) VerifyCredentials(ctx context.Context, baseURL, email, password string) (*moodle.Session, error) {
 	sess, err := s.client.NewSession(baseURL)
 	if err != nil {
+		slog.Warn("moodle verify credentials: session init failed", "base_url", baseURL, "err", err)
 		return nil, err
 	}
 	lctx, cancel := context.WithTimeout(ctx, s.cfg.LoginTimeout)
@@ -120,6 +126,49 @@ func (s *Service) VerifyCredentials(ctx context.Context, baseURL, email, passwor
 		return nil, err
 	}
 	return sess, nil
+}
+
+// VerifyCookies validates browser-captured cookies against baseURL (checking
+// /my/ and following SAML relays if an IdP cookie is present) and returns the
+// live session with any refreshed cookies.
+func (s *Service) VerifyCookies(ctx context.Context, baseURL string, cookies []moodle.StoredCookie) (*moodle.Session, error) {
+	if len(cookies) == 0 {
+		return nil, moodle.ErrBrowserSessionExpired
+	}
+	for _, c := range cookies {
+		if strings.TrimSpace(c.Origin) != "" {
+			if err := s.client.ValidateURL(c.Origin); err != nil {
+				slog.Warn("moodle verify cookies: rejected cookie origin", "base_url", baseURL, "origin", c.Origin, "err", err)
+				return nil, err
+			}
+		}
+	}
+	sess, err := s.client.NewSessionWithCookies(baseURL, cookies)
+	if err != nil {
+		slog.Warn("moodle verify cookies: session init failed", "base_url", baseURL, "err", err)
+		return nil, err
+	}
+	lctx, cancel := context.WithTimeout(ctx, s.cfg.LoginTimeout)
+	defer cancel()
+	if _, err := sess.TryReloginFromCookies(lctx); err != nil {
+		cnt, names := sess.CookieSummary()
+		slog.Warn("moodle verify cookies failed",
+			"base_url", baseURL, "cookie_count", cnt, "cookie_names", names, "err", err)
+		return nil, err
+	}
+	return sess, nil
+}
+
+// EncryptCookies marshals and AES-GCM encrypts a session's cookie jar for storage.
+func (s *Service) EncryptCookies(cookies []moodle.StoredCookie) ([]byte, error) {
+	if len(cookies) == 0 {
+		return nil, nil
+	}
+	raw, err := moodle.MarshalCookies(cookies)
+	if err != nil {
+		return nil, err
+	}
+	return store.Encrypt(s.key, raw)
 }
 
 func (s *Service) PutVerifiedSession(userID, moodleID int64, sess *moodle.Session) {
@@ -140,16 +189,40 @@ func (s *Service) MoodleView(m *store.UserMoodle) MoodleView {
 	if !st.WarmedAt.IsZero() {
 		warmedAt = st.WarmedAt.UTC().Format(time.RFC3339)
 	}
-	return MoodleView{
-		ID:            m.ID,
-		URL:           m.URL,
-		Name:          m.Name,
-		MoodleEmail:   m.MoodleEmail,
-		SessionState:  st.State,
-		WarmedAt:      warmedAt,
-		LastError:     st.LastError,
-		LastErrorCode: st.LastErrorCode,
+	authMode := m.AuthMode
+	if authMode == "" {
+		authMode = store.AuthModePassword
 	}
+	return MoodleView{
+		ID:              m.ID,
+		URL:             m.URL,
+		Name:            m.Name,
+		MoodleEmail:     m.MoodleEmail,
+		AuthMode:        authMode,
+		HasSavedSession: len(m.CookiesEnc) > 0,
+		SessionState:    st.State,
+		WarmedAt:        warmedAt,
+		LastError:       st.LastError,
+		LastErrorCode:   st.LastErrorCode,
+	}
+}
+
+func (s *Service) getSession(ctx context.Context, m *store.UserMoodle) (*sessions.Result, error) {
+	var pw string
+	if m.AuthMode != store.AuthModeBrowser && len(m.PasswordEnc) > 0 {
+		dec, err := s.decryptPassword(m)
+		if err != nil {
+			slog.Error("moodle password decrypt failed",
+				"user_id", m.UserID, "moodle_id", m.ID, "moodle_url", m.URL, "err", err)
+			return nil, fmt.Errorf("decrypt stored password: %w", err)
+		}
+		pw = dec
+	}
+	persisted := s.decryptCookies(m)
+	key := sessions.Key{MoodleID: m.ID, UserID: m.UserID}
+	return s.sessions.GetWithCookies(ctx, key, m.URL, m.AuthMode, m.MoodleEmail, pw, persisted, func(updated []moodle.StoredCookie) {
+		s.persistCookies(m, updated)
+	})
 }
 
 // WarmOne warms a single user-scoped Moodle connection.
@@ -161,19 +234,26 @@ func (s *Service) WarmOne(ctx context.Context, m *store.UserMoodle) WarmOutcome 
 		Name:         m.Name,
 		SessionState: sessions.ReadinessNone,
 	}
-	pw, err := s.decryptPassword(m)
-	if err != nil {
-		out.Error = "Stored Moodle password could not be decrypted; please re-enter your credentials."
-		out.Code = CodeBadCredentials
-		out.DurationMS = time.Since(start).Milliseconds()
-		s.sessions.SetError(sessions.Key{MoodleID: m.ID, UserID: m.UserID}, out.Code, out.Error)
-		return out
-	}
 	key := sessions.Key{MoodleID: m.ID, UserID: m.UserID}
-	res, err := s.sessions.Get(ctx, key, m.URL, m.MoodleEmail, pw)
+	if m.AuthMode != store.AuthModeBrowser && len(m.PasswordEnc) > 0 {
+		if _, err := s.decryptPassword(m); err != nil {
+			slog.Error("warm: decrypt moodle password failed",
+				"user_id", m.UserID, "moodle_id", m.ID, "moodle_url", m.URL, "err", err)
+			out.Error = "Stored Moodle password could not be decrypted; please re-enter your credentials."
+			out.Code = CodeBadCredentials
+			out.DurationMS = time.Since(start).Milliseconds()
+			s.sessions.SetError(key, out.Code, out.Error)
+			return out
+		}
+	}
+	res, err := s.getSession(ctx, m)
 	out.DurationMS = time.Since(start).Milliseconds()
 	if err != nil {
 		code, msg := ClassifyLoginError(err)
+		slog.Warn("warm failed",
+			"user_id", m.UserID, "moodle_id", m.ID, "moodle_url", m.URL,
+			"auth_mode", m.AuthMode, "code", code, "msg", msg,
+			"dur_ms", out.DurationMS, "err", err)
 		out.Error = msg
 		out.Code = code
 		s.sessions.SetError(key, code, msg)
@@ -231,6 +311,19 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 			DurationMS: dur,
 		}
 		saved, err := s.store.InsertAttendanceMark(rec)
+		if err != nil {
+			slog.Error("persist attendance mark failed",
+				"user_id", u.ID, "moodle_id", mid, "status", status, "code", code, "err", err)
+		}
+		if status == StatusConfirmed {
+			slog.Info("attendance mark completed",
+				"user_id", u.ID, "moodle_id", mid, "moodle_name", mname,
+				"status", status, "code", code, "method", method, "dur_ms", dur)
+		} else {
+			slog.Warn("attendance mark did not confirm",
+				"user_id", u.ID, "moodle_id", mid, "moodle_name", mname,
+				"status", status, "code", code, "method", method, "detail", detail, "dur_ms", dur)
+		}
 		res := Result{
 			MoodleID:   mid,
 			MoodleName: mname,
@@ -265,24 +358,32 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 		matched, err = s.store.MatchUserMoodle(u.ID, link)
 	}
 	if err != nil {
+		slog.Warn("mark: link did not match any connected moodle",
+			"user_id", u.ID, "moodle_id", moodleID, "err", err)
 		msg := "This link does not match any of your connected Moodle accounts."
 		emit(StepEvent{Step: "resolve", Detail: msg})
 		return persist(StatusFailed, CodeMoodleNotConfigured, "", msg)
 	}
 	emit(StepEvent{Step: "resolve", Detail: fmt.Sprintf("Matched %s.", matched.Name)})
 
-	pw, err := s.decryptPassword(matched)
-	if err != nil {
-		msg := "Stored Moodle credentials could not be decrypted; please update your login."
-		emit(StepEvent{Step: "session", Detail: msg})
-		return persist(StatusFailed, CodeBadCredentials, "", msg)
+	if matched.AuthMode != store.AuthModeBrowser && len(matched.PasswordEnc) > 0 {
+		if _, err := s.decryptPassword(matched); err != nil {
+			slog.Error("mark: decrypt moodle password failed",
+				"user_id", u.ID, "moodle_id", matched.ID, "err", err)
+			msg := "Stored Moodle credentials could not be decrypted; please update your login."
+			emit(StepEvent{Step: "session", Detail: msg})
+			return persist(StatusFailed, CodeBadCredentials, "", msg)
+		}
 	}
 
 	key := sessions.Key{MoodleID: matched.ID, UserID: u.ID}
 	emit(StepEvent{Step: "session", Detail: "Checking Moodle session…"})
-	res, err := s.sessions.Get(ctx, key, matched.URL, matched.MoodleEmail, pw)
+	res, err := s.getSession(ctx, matched)
 	if err != nil {
 		code, msg := ClassifyLoginError(err)
+		slog.Warn("mark: session acquisition failed",
+			"user_id", u.ID, "moodle_id", matched.ID, "auth_mode", matched.AuthMode,
+			"code", code, "err", err)
 		s.sessions.SetError(key, code, msg)
 		emit(StepEvent{Step: "session", Detail: msg})
 		return persist(StatusFailed, code, "", msg)
@@ -306,6 +407,8 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 		cancel()
 		if err != nil {
 			code, msg := classifyNetworkError(err, "Could not open the attendance link.")
+			slog.Warn("mark: open attendance link failed",
+				"user_id", u.ID, "moodle_id", matched.ID, "code", code, "err", err)
 			emit(StepEvent{Step: "open", Detail: msg})
 			return persist(StatusFailed, code, "", msg)
 		}
@@ -330,16 +433,24 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 
 		case a.NeedsLogin:
 			if reloggedIn {
+				code := CodeBadCredentials
 				msg := "Moodle kept redirecting to the login page; please check your credentials."
+				if matched.AuthMode == store.AuthModeBrowser {
+					code = CodeBrowserSignInRequired
+					msg = "Your browser Moodle session expired. Sign in again with browser."
+				}
 				emit(StepEvent{Step: "verify", Detail: msg})
-				return persist(StatusFailed, CodeBadCredentials, "", msg)
+				return persist(StatusFailed, code, "", msg)
 			}
 			reloggedIn = true
 			emit(StepEvent{Step: "reauth", Detail: "Moodle session expired; signing in again…"})
 			s.sessions.Invalidate(key)
-			rl, err := s.sessions.Get(ctx, key, matched.URL, matched.MoodleEmail, pw)
+			rl, err := s.getSession(ctx, matched)
 			if err != nil {
 				code, msg := ClassifyLoginError(err)
+				slog.Warn("mark: reauth failed",
+					"user_id", u.ID, "moodle_id", matched.ID, "auth_mode", matched.AuthMode,
+					"code", code, "err", err)
 				s.sessions.SetError(key, code, msg)
 				emit(StepEvent{Step: "reauth", Detail: msg})
 				return persist(StatusFailed, code, "", msg)
@@ -354,6 +465,8 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 			cancel()
 			if err != nil {
 				code, msg := classifyNetworkError(err, "Could not submit the attendance form.")
+				slog.Warn("mark: submit manual attendance form failed",
+					"user_id", u.ID, "moodle_id", matched.ID, "code", code, "err", err)
 				emit(StepEvent{Step: "form", Detail: msg})
 				return persist(StatusFailed, code, "", msg)
 			}
@@ -375,9 +488,12 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 				reloggedIn = true
 				emit(StepEvent{Step: "reauth", Detail: "Moodle session expired during submit; signing in again…"})
 				s.sessions.Invalidate(key)
-				rl, err := s.sessions.Get(ctx, key, matched.URL, matched.MoodleEmail, pw)
+				rl, err := s.getSession(ctx, matched)
 				if err != nil {
 					code, msg := ClassifyLoginError(err)
+					slog.Warn("mark: reauth during submit failed",
+						"user_id", u.ID, "moodle_id", matched.ID, "auth_mode", matched.AuthMode,
+						"code", code, "err", err)
 					s.sessions.SetError(key, code, msg)
 					emit(StepEvent{Step: "reauth", Detail: msg})
 					return persist(StatusFailed, code, "", msg)
@@ -386,12 +502,16 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 				continue
 			default:
 				msg := unconfirmedDetail(sub.Body)
+				slog.Warn("mark: unconfirmed page after form submit",
+					"user_id", u.ID, "moodle_id", matched.ID, "http_status", sub.StatusCode, "detail", msg)
 				emit(StepEvent{Step: "verify", Detail: msg})
 				return persist(StatusFailed, CodeUnconfirmedPage, "", msg)
 			}
 
 		default:
 			msg := unconfirmedDetail(resp.Body)
+			slog.Warn("mark: unconfirmed page after open",
+				"user_id", u.ID, "moodle_id", matched.ID, "http_status", resp.StatusCode, "detail", msg)
 			emit(StepEvent{Step: "verify", Detail: msg})
 			return persist(StatusFailed, CodeUnconfirmedPage, "", msg)
 		}
@@ -404,6 +524,41 @@ func (s *Service) decryptPassword(m *store.UserMoodle) (string, error) {
 		return "", err
 	}
 	return string(pw), nil
+}
+
+func (s *Service) decryptCookies(m *store.UserMoodle) []moodle.StoredCookie {
+	if len(m.CookiesEnc) == 0 {
+		return nil
+	}
+	raw, err := store.Decrypt(s.key, m.CookiesEnc)
+	if err != nil {
+		slog.Warn("decrypt moodle cookies failed",
+			"user_id", m.UserID, "moodle_id", m.ID, "err", err)
+		return nil
+	}
+	cookies, err := moodle.UnmarshalCookies(raw)
+	if err != nil {
+		slog.Warn("unmarshal moodle cookies failed",
+			"user_id", m.UserID, "moodle_id", m.ID, "err", err)
+		return nil
+	}
+	return cookies
+}
+
+func (s *Service) persistCookies(m *store.UserMoodle, cookies []moodle.StoredCookie) {
+	if len(cookies) == 0 {
+		return
+	}
+	enc, err := s.EncryptCookies(cookies)
+	if err != nil {
+		slog.Error("encrypt updated moodle cookies failed",
+			"user_id", m.UserID, "moodle_id", m.ID, "err", err)
+		return
+	}
+	if err := s.store.UpdateUserMoodleCookies(m.UserID, m.ID, enc); err != nil {
+		slog.Error("persist updated moodle cookies failed",
+			"user_id", m.UserID, "moodle_id", m.ID, "err", err)
+	}
 }
 
 func unconfirmedDetail(body string) string {
@@ -431,16 +586,31 @@ func submitWithRetry(ctx context.Context, sess *moodle.Session, pageURL string, 
 }
 
 // ClassifyLoginError maps Moodle client errors to typed v2 error codes and
-// student-friendly messages.
+// student-friendly messages (including extracted IdP error banner details when present).
 func ClassifyLoginError(err error) (code string, msg string) {
+	var le *moodle.LoginError
+	pageErr := ""
+	if errors.As(err, &le) && le != nil {
+		pageErr = strings.TrimSpace(le.PageError)
+	}
 	switch {
-	case errors.Is(err, moodle.ErrBadCredentials):
-		return CodeBadCredentials, "Moodle rejected your username or password."
+	case errors.Is(err, moodle.ErrCaptchaRequired):
+		return CodeCaptchaRequired, "This Moodle login is protected by CAPTCHA. Sign in with browser instead."
 	case errors.Is(err, moodle.ErrNeedsOTP):
-		return CodeMFARequired, "This Moodle requires a one-time MFA/OTP code and cannot sign in with password alone."
+		return CodeMFARequired, "This Moodle requires a one-time MFA/OTP code. Sign in with browser instead."
+	case errors.Is(err, moodle.ErrBrowserSessionExpired):
+		return CodeBrowserSignInRequired, "Your browser Moodle session expired. Sign in again with browser."
+	case errors.Is(err, moodle.ErrBadCredentials):
+		if pageErr != "" {
+			return CodeBadCredentials, "Moodle rejected your username or password: " + pageErr
+		}
+		return CodeBadCredentials, "Moodle rejected your username or password."
 	case errors.Is(err, moodle.ErrPrivateAddress):
 		return CodeInvalidLink, "That Moodle URL points to a restricted local or private network address."
 	case errors.Is(err, moodle.ErrLoginFailed):
+		if pageErr != "" {
+			return CodeBadCredentials, "Moodle login did not succeed: " + pageErr
+		}
 		return CodeBadCredentials, "Moodle login did not succeed; please check your URL and credentials."
 	default:
 		return classifyNetworkError(err, "Could not reach the Moodle server.")

@@ -28,16 +28,25 @@ type User struct {
 	PasswordHash string
 }
 
-// UserMoodle is one user's private Moodle connection and encrypted credentials.
+const (
+	AuthModePassword = "password"
+	AuthModeBrowser  = "browser"
+)
+
+// UserMoodle is one user's private Moodle connection and encrypted credentials
+// and/or encrypted browser session cookie jar.
 type UserMoodle struct {
-	ID          int64
-	UserID      int64
-	URL         string
-	Name        string
-	MoodleEmail string
-	PasswordEnc []byte
-	CreatedAt   int64
-	UpdatedAt   int64
+	ID               int64
+	UserID           int64
+	URL              string
+	Name             string
+	MoodleEmail      string
+	PasswordEnc      []byte
+	AuthMode         string // password|browser
+	CookiesEnc       []byte
+	CookiesUpdatedAt int64
+	CreatedAt        int64
+	UpdatedAt        int64
 }
 
 // AttendanceMark is a persisted record of an attendance marking attempt.
@@ -98,14 +107,17 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
 	expires_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS user_moodles (
-	id           INTEGER PRIMARY KEY,
-	user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-	url          TEXT NOT NULL,
-	name         TEXT NOT NULL,
-	moodle_email TEXT NOT NULL,
-	password_enc BLOB NOT NULL,
-	created_at   INTEGER NOT NULL,
-	updated_at   INTEGER NOT NULL,
+	id                 INTEGER PRIMARY KEY,
+	user_id            INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	url                TEXT NOT NULL,
+	name               TEXT NOT NULL,
+	moodle_email       TEXT NOT NULL,
+	password_enc       BLOB NOT NULL,
+	auth_mode          TEXT NOT NULL DEFAULT 'password',
+	cookies_enc        BLOB,
+	cookies_updated_at INTEGER NOT NULL DEFAULT 0,
+	created_at         INTEGER NOT NULL,
+	updated_at         INTEGER NOT NULL,
 	UNIQUE(user_id, url)
 );
 CREATE TABLE IF NOT EXISTS attendance_marks (
@@ -126,8 +138,50 @@ CREATE INDEX IF NOT EXISTS idx_tokens_expires ON auth_tokens(expires_at);
 CREATE INDEX IF NOT EXISTS idx_user_moodles_user ON user_moodles(user_id);
 CREATE INDEX IF NOT EXISTS idx_att_marks_user_created ON attendance_marks(user_id, created_at DESC, id DESC);
 `
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	return s.ensureUserMoodleColumns()
+}
+
+func (s *Store) ensureUserMoodleColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(user_moodles)`)
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cols[strings.ToLower(name)] = true
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	alters := []struct {
+		col string
+		sql string
+	}{
+		{"auth_mode", `ALTER TABLE user_moodles ADD COLUMN auth_mode TEXT NOT NULL DEFAULT 'password'`},
+		{"cookies_enc", `ALTER TABLE user_moodles ADD COLUMN cookies_enc BLOB`},
+		{"cookies_updated_at", `ALTER TABLE user_moodles ADD COLUMN cookies_updated_at INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, a := range alters {
+		if !cols[a.col] {
+			if _, err := s.db.Exec(a.sql); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // --- users & tokens ---
@@ -220,9 +274,15 @@ func DefaultMoodleName(normURL string) string {
 	return u.Hostname()
 }
 
-// UpsertUserMoodle creates or updates one user's Moodle connection by (user_id, normalized_url).
-// Returns the stored record and whether a new row was created.
+// UpsertUserMoodle creates or updates one user's password-authenticated Moodle
+// connection by (user_id, normalized_url).
 func (s *Store) UpsertUserMoodle(userID int64, rawURL, name, moodleEmail string, pwEnc []byte) (*UserMoodle, bool, error) {
+	return s.UpsertUserMoodleWithAuth(userID, rawURL, name, moodleEmail, AuthModePassword, pwEnc, nil)
+}
+
+// UpsertUserMoodleWithAuth creates or updates a user's Moodle connection with
+// explicit auth_mode ("password" or "browser") and optional encrypted cookie jar.
+func (s *Store) UpsertUserMoodleWithAuth(userID int64, rawURL, name, moodleEmail, authMode string, pwEnc, cookiesEnc []byte) (*UserMoodle, bool, error) {
 	norm, err := NormalizeURL(rawURL)
 	if err != nil {
 		return nil, false, err
@@ -231,7 +291,17 @@ func (s *Store) UpsertUserMoodle(userID int64, rawURL, name, moodleEmail string,
 	if name == "" {
 		name = DefaultMoodleName(norm)
 	}
+	if authMode != AuthModeBrowser {
+		authMode = AuthModePassword
+	}
+	if pwEnc == nil {
+		pwEnc = []byte{}
+	}
 	now := time.Now().Unix()
+	cookiesUpdatedAt := int64(0)
+	if len(cookiesEnc) > 0 {
+		cookiesUpdatedAt = now
+	}
 
 	existing, err := s.UserMoodleByURL(userID, norm)
 	created := errors.Is(err, ErrNotFound)
@@ -241,9 +311,9 @@ func (s *Store) UpsertUserMoodle(userID int64, rawURL, name, moodleEmail string,
 
 	if created {
 		res, err := s.db.Exec(`
-			INSERT INTO user_moodles(user_id, url, name, moodle_email, password_enc, created_at, updated_at)
-			VALUES(?,?,?,?,?,?,?)`,
-			userID, norm, name, moodleEmail, pwEnc, now, now)
+			INSERT INTO user_moodles(user_id, url, name, moodle_email, password_enc, auth_mode, cookies_enc, cookies_updated_at, created_at, updated_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			userID, norm, name, moodleEmail, pwEnc, authMode, cookiesEnc, cookiesUpdatedAt, now, now)
 		if err != nil {
 			return nil, false, err
 		}
@@ -257,9 +327,9 @@ func (s *Store) UpsertUserMoodle(userID int64, rawURL, name, moodleEmail string,
 
 	_, err = s.db.Exec(`
 		UPDATE user_moodles
-		SET name = ?, moodle_email = ?, password_enc = ?, updated_at = ?
+		SET name = ?, moodle_email = ?, password_enc = ?, auth_mode = ?, cookies_enc = ?, cookies_updated_at = ?, updated_at = ?
 		WHERE id = ? AND user_id = ?`,
-		name, moodleEmail, pwEnc, now, existing.ID, userID)
+		name, moodleEmail, pwEnc, authMode, cookiesEnc, cookiesUpdatedAt, now, existing.ID, userID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -268,12 +338,15 @@ func (s *Store) UpsertUserMoodle(userID int64, rawURL, name, moodleEmail string,
 }
 
 func (s *Store) UpdateUserMoodle(userID, id int64, name, moodleEmail string, pwEnc []byte) (*UserMoodle, error) {
+	if pwEnc == nil {
+		pwEnc = []byte{}
+	}
 	now := time.Now().Unix()
 	res, err := s.db.Exec(`
 		UPDATE user_moodles
-		SET name = ?, moodle_email = ?, password_enc = ?, updated_at = ?
+		SET name = ?, moodle_email = ?, password_enc = ?, auth_mode = ?, cookies_enc = NULL, cookies_updated_at = 0, updated_at = ?
 		WHERE id = ? AND user_id = ?`,
-		name, moodleEmail, pwEnc, now, id, userID)
+		name, moodleEmail, pwEnc, AuthModePassword, now, id, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -282,6 +355,65 @@ func (s *Store) UpdateUserMoodle(userID, id int64, name, moodleEmail string, pwE
 		return nil, ErrNotFound
 	}
 	return s.UserMoodleByID(userID, id)
+}
+
+// UpdateUserMoodleMetadata updates display name (and optionally email) without
+// changing auth_mode or credentials.
+func (s *Store) UpdateUserMoodleMetadata(userID, id int64, name, moodleEmail string) (*UserMoodle, error) {
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`
+		UPDATE user_moodles
+		SET name = ?, moodle_email = ?, updated_at = ?
+		WHERE id = ? AND user_id = ?`,
+		name, moodleEmail, now, id, userID)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.UserMoodleByID(userID, id)
+}
+
+// UpdateUserMoodleBrowserSession saves a newly verified browser cookie jar for
+// an existing Moodle connection and switches its auth_mode to "browser".
+func (s *Store) UpdateUserMoodleBrowserSession(userID, id int64, name, moodleEmail string, cookiesEnc []byte) (*UserMoodle, error) {
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`
+		UPDATE user_moodles
+		SET name = ?, moodle_email = ?, auth_mode = ?, cookies_enc = ?, cookies_updated_at = ?, updated_at = ?
+		WHERE id = ? AND user_id = ?`,
+		name, moodleEmail, AuthModeBrowser, cookiesEnc, now, now, id, userID)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.UserMoodleByID(userID, id)
+}
+
+// UpdateUserMoodleCookies updates only the encrypted cookie jar blob (e.g. when
+// a live session refreshes Moodle or IdP cookies).
+func (s *Store) UpdateUserMoodleCookies(userID, id int64, cookiesEnc []byte) error {
+	now := time.Now().Unix()
+	ts := now
+	if len(cookiesEnc) == 0 {
+		ts = 0
+	}
+	_, err := s.db.Exec(`
+		UPDATE user_moodles
+		SET cookies_enc = ?, cookies_updated_at = ?, updated_at = ?
+		WHERE id = ? AND user_id = ?`,
+		cookiesEnc, ts, now, id, userID)
+	return err
+}
+
+// ClearUserMoodleCookies removes any persisted cookie jar for the Moodle connection.
+func (s *Store) ClearUserMoodleCookies(userID, id int64) error {
+	return s.UpdateUserMoodleCookies(userID, id, nil)
 }
 
 func (s *Store) DeleteUserMoodle(userID, id int64) error {
@@ -296,13 +428,24 @@ func (s *Store) DeleteUserMoodle(userID, id int64) error {
 	return nil
 }
 
-func (s *Store) UserMoodleByID(userID, id int64) (*UserMoodle, error) {
+func scanUserMoodle(scan func(dest ...any) error) (*UserMoodle, error) {
 	m := &UserMoodle{}
-	err := s.db.QueryRow(`
-		SELECT id, user_id, url, name, moodle_email, password_enc, created_at, updated_at
+	err := scan(&m.ID, &m.UserID, &m.URL, &m.Name, &m.MoodleEmail, &m.PasswordEnc, &m.AuthMode, &m.CookiesEnc, &m.CookiesUpdatedAt, &m.CreatedAt, &m.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if m.AuthMode == "" {
+		m.AuthMode = AuthModePassword
+	}
+	return m, nil
+}
+
+func (s *Store) UserMoodleByID(userID, id int64) (*UserMoodle, error) {
+	row := s.db.QueryRow(`
+		SELECT id, user_id, url, name, moodle_email, password_enc, auth_mode, cookies_enc, cookies_updated_at, created_at, updated_at
 		FROM user_moodles WHERE id = ? AND user_id = ?`,
-		id, userID).
-		Scan(&m.ID, &m.UserID, &m.URL, &m.Name, &m.MoodleEmail, &m.PasswordEnc, &m.CreatedAt, &m.UpdatedAt)
+		id, userID)
+	m, err := scanUserMoodle(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -310,12 +453,11 @@ func (s *Store) UserMoodleByID(userID, id int64) (*UserMoodle, error) {
 }
 
 func (s *Store) UserMoodleByURL(userID int64, normURL string) (*UserMoodle, error) {
-	m := &UserMoodle{}
-	err := s.db.QueryRow(`
-		SELECT id, user_id, url, name, moodle_email, password_enc, created_at, updated_at
+	row := s.db.QueryRow(`
+		SELECT id, user_id, url, name, moodle_email, password_enc, auth_mode, cookies_enc, cookies_updated_at, created_at, updated_at
 		FROM user_moodles WHERE user_id = ? AND url = ?`,
-		userID, normURL).
-		Scan(&m.ID, &m.UserID, &m.URL, &m.Name, &m.MoodleEmail, &m.PasswordEnc, &m.CreatedAt, &m.UpdatedAt)
+		userID, normURL)
+	m, err := scanUserMoodle(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -324,7 +466,7 @@ func (s *Store) UserMoodleByURL(userID int64, normURL string) (*UserMoodle, erro
 
 func (s *Store) ListUserMoodles(userID int64) ([]UserMoodle, error) {
 	rows, err := s.db.Query(`
-		SELECT id, user_id, url, name, moodle_email, password_enc, created_at, updated_at
+		SELECT id, user_id, url, name, moodle_email, password_enc, auth_mode, cookies_enc, cookies_updated_at, created_at, updated_at
 		FROM user_moodles WHERE user_id = ? ORDER BY id`, userID)
 	if err != nil {
 		return nil, err
@@ -332,11 +474,11 @@ func (s *Store) ListUserMoodles(userID int64) ([]UserMoodle, error) {
 	defer rows.Close()
 	out := make([]UserMoodle, 0)
 	for rows.Next() {
-		var m UserMoodle
-		if err := rows.Scan(&m.ID, &m.UserID, &m.URL, &m.Name, &m.MoodleEmail, &m.PasswordEnc, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		m, err := scanUserMoodle(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, m)
+		out = append(out, *m)
 	}
 	return out, rows.Err()
 }

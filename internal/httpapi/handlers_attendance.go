@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 // handleWarm pre-authenticates one or all of the user's Moodle connections.
 // Always returns 200 {"warmed": [...]} or 404 {"error", "code": "moodle_not_configured"}.
 func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.User) {
+	reqID := requestIDFrom(r.Context())
 	var req struct {
 		MoodleID  int64  `json:"moodle_id"`
 		MoodleURL string `json:"moodle_url"`
@@ -36,6 +38,7 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 			return
 		}
 		if err != nil {
+			slog.Error("warm: lookup by id failed", "req_id", reqID, "user_id", u.ID, "moodle_id", req.MoodleID, "err", err)
 			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
 			return
 		}
@@ -51,6 +54,7 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 			return
 		}
 		if err != nil {
+			slog.Error("warm: lookup by url failed", "req_id", reqID, "user_id", u.ID, "err", err)
 			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
 			return
 		}
@@ -65,6 +69,7 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 		return
 	}
 	if err != nil {
+		slog.Error("warm: list moodles failed", "req_id", reqID, "user_id", u.ID, "err", err)
 		writeErr(w, http.StatusInternalServerError, "internal", "could not list moodles")
 		return
 	}
@@ -76,6 +81,7 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 // mobile network blip never aborts an in-flight mark; the outcome is always
 // persisted in attendance_marks.
 func (s *Server) handleMark(w http.ResponseWriter, r *http.Request, u *store.User) {
+	reqID := requestIDFrom(r.Context())
 	var req struct {
 		Link     string `json:"link"`
 		MoodleID int64  `json:"moodle_id"`
@@ -91,6 +97,7 @@ func (s *Server) handleMark(w http.ResponseWriter, r *http.Request, u *store.Use
 
 	sse, ok := newSSE(w)
 	if !ok {
+		slog.Warn("mark: response writer does not support SSE streaming", "req_id", reqID, "user_id", u.ID)
 		return
 	}
 	hbCtx, stopHB := context.WithCancel(context.Background())
@@ -101,10 +108,14 @@ func (s *Server) handleMark(w http.ResponseWriter, r *http.Request, u *store.Use
 	defer cancel()
 
 	res := s.att.Mark(markCtx, u, req.Link, req.MoodleID, func(e att.StepEvent) {
-		_ = sse.send("step", e)
+		if err := sse.send("step", e); err != nil {
+			slog.Warn("sse step write failed", "req_id", reqID, "user_id", u.ID, "step", e.Step, "err", err)
+		}
 	})
 	stopHB()
-	_ = sse.send("result", res)
+	if err := sse.send("result", res); err != nil {
+		slog.Warn("sse result write failed", "req_id", reqID, "user_id", u.ID, "code", res.Code, "err", err)
+	}
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, u *store.User) {
@@ -116,6 +127,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, u *store.
 	}
 	marks, err := s.store.ListAttendanceMarks(u.ID, limit)
 	if err != nil {
+		slog.Error("load attendance history failed", "req_id", requestIDFrom(r.Context()), "user_id", u.ID, "err", err)
 		writeErr(w, http.StatusInternalServerError, "internal", "could not load attendance history")
 		return
 	}

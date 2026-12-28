@@ -83,10 +83,21 @@ class MarkAlertsTest {
     }
 
     @Test
-    fun mfaAndPasswordRequiredReturnClearWarnings() {
+    fun mfaCaptchaBrowserSessionAndPasswordRequiredReturnClearWarnings() {
         val mfa = MarkAlerts.fromResult(result(code = "mfa_required"))
         assertEquals(MarkAlerts.Tone.WARNING, mfa.tone)
         assertEquals("Extra verification required", mfa.title)
+        assertEquals(MarkAlerts.RecoveryAction.BROWSER_SIGN_IN, mfa.action)
+
+        val captcha = MarkAlerts.fromResult(result(code = "captcha_required"))
+        assertEquals(MarkAlerts.Tone.WARNING, captcha.tone)
+        assertEquals("Browser sign-in required", captcha.title)
+        assertEquals(MarkAlerts.RecoveryAction.BROWSER_SIGN_IN, captcha.action)
+
+        val expired = MarkAlerts.fromResult(result(code = "browser_signin_required"))
+        assertEquals(MarkAlerts.Tone.WARNING, expired.tone)
+        assertEquals("Moodle session expired", expired.title)
+        assertEquals(MarkAlerts.RecoveryAction.BROWSER_SIGN_IN, expired.action)
 
         val pwd = MarkAlerts.fromResult(result(code = "password_required"))
         assertEquals(MarkAlerts.Tone.WARNING, pwd.tone)

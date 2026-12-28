@@ -10,6 +10,7 @@ import com.moodlemark.app.databinding.ItemMoodleManageBinding
 
 class MoodleManageAdapter(
     private val onSelect: (MoodleConnection) -> Unit,
+    private val onBrowserSignIn: (MoodleConnection) -> Unit,
     private val onEdit: (MoodleConnection) -> Unit,
     private val onClearSession: (MoodleConnection) -> Unit,
     private val onRemove: (MoodleConnection) -> Unit,
@@ -41,10 +42,14 @@ class MoodleManageAdapter(
             val isActive = item.id == selectedId
 
             binding.moodleItemName.text = item.displayName
-            binding.moodleItemSubtitle.text = listOf(item.moodleEmail, MoodleConnection.hostOf(item.url))
-                .filter { it.isNotBlank() }
-                .joinToString(" · ")
-                .ifBlank { item.url }
+            val host = MoodleConnection.hostOf(item.url)
+            binding.moodleItemSubtitle.text = when {
+                item.moodleEmail.isNotBlank() -> listOf(item.moodleEmail, host)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · ")
+                item.isBrowserAuth && host.isNotBlank() -> ctx.getString(R.string.browser_auth_subtitle, host)
+                else -> host.ifBlank { item.url }
+            }
 
             binding.moodleItemActiveBadge.visibility = if (isActive) View.VISIBLE else View.GONE
             binding.moodleItemCard.strokeColor = ContextCompat.getColor(
@@ -82,9 +87,13 @@ class MoodleManageAdapter(
             binding.moodleItemStatusDot.backgroundTintList =
                 ColorStateList.valueOf(ContextCompat.getColor(ctx, fgRes))
 
-            binding.moodleItemClearSessionBtn.visibility = if (item.isReady) View.VISIBLE else View.GONE
+            binding.moodleItemSignInBtn.visibility =
+                if (item.isBrowserAuth || item.needsBrowserSignIn) View.VISIBLE else View.GONE
+            binding.moodleItemClearSessionBtn.visibility =
+                if (item.isReady || item.hasSavedSession) View.VISIBLE else View.GONE
 
             binding.moodleItemCard.setOnClickListener { onSelect(item) }
+            binding.moodleItemSignInBtn.setOnClickListener { onBrowserSignIn(item) }
             binding.moodleItemEditBtn.setOnClickListener { onEdit(item) }
             binding.moodleItemClearSessionBtn.setOnClickListener { onClearSession(item) }
             binding.moodleItemRemoveBtn.setOnClickListener { onRemove(item) }

@@ -5,6 +5,7 @@ package sessions
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -98,11 +99,23 @@ func NewManager(client *moodle.Client, freshness, keepAliveWindow, loginTimeout 
 	}
 }
 
-// Get returns a live Moodle session for key, logging in if needed.
-// Concurrent calls for the same key coalesce via singleflight: the leader runs
-// on a detached LoginTimeout budget so one caller disconnecting cannot poison
-// peer waiters, while each waiter honors its own ctx.Done().
+// Get returns a live Moodle session for key using password authentication.
 func (m *Manager) Get(ctx context.Context, key Key, baseURL, moodleEmail, moodlePassword string) (*Result, error) {
+	return m.GetWithCookies(ctx, key, baseURL, "password", moodleEmail, moodlePassword, nil, nil)
+}
+
+// GetWithCookies returns a live Moodle session for key, coalescing concurrent
+// callers via singleflight. It reuses warm in-memory sessions first, then
+// attempts to rehydrate and refresh persisted cookies (including silent SAML
+// relay via IdP cookies), and falls back to password login only when authMode
+// is "password" and a password is available.
+func (m *Manager) GetWithCookies(
+	ctx context.Context,
+	key Key,
+	baseURL, authMode, moodleEmail, moodlePassword string,
+	persistedCookies []moodle.StoredCookie,
+	onCookiesUpdated func([]moodle.StoredCookie),
+) (*Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -122,7 +135,7 @@ func (m *Manager) Get(ctx context.Context, key Key, baseURL, moodleEmail, moodle
 
 	go func() {
 		lctx, cancel := context.WithTimeout(context.Background(), m.loginTimeout)
-		res, err := m.get(lctx, key, baseURL, moodleEmail, moodlePassword)
+		res, err := m.get(lctx, key, baseURL, authMode, moodleEmail, moodlePassword, persistedCookies, onCookiesUpdated)
 		cancel()
 
 		c.res, c.err = res, err
@@ -140,7 +153,13 @@ func (m *Manager) Get(ctx context.Context, key Key, baseURL, moodleEmail, moodle
 	}
 }
 
-func (m *Manager) get(ctx context.Context, key Key, baseURL, email, password string) (*Result, error) {
+func (m *Manager) get(
+	ctx context.Context,
+	key Key,
+	baseURL, authMode, email, password string,
+	persistedCookies []moodle.StoredCookie,
+	onCookiesUpdated func([]moodle.StoredCookie),
+) (*Result, error) {
 	now := time.Now()
 	if e, ok := m.lookup(key); ok && now.Before(e.expiresAt) {
 		if now.Sub(e.verifiedAt) < m.freshness {
@@ -155,6 +174,9 @@ func (m *Manager) get(ctx context.Context, key Key, baseURL, email, password str
 		alive, err := e.sess.IsAlive(ctx)
 		if err == nil && alive {
 			m.touch(key)
+			if onCookiesUpdated != nil {
+				onCookiesUpdated(e.sess.ExportCookies())
+			}
 			return &Result{
 				Session:    e.sess,
 				State:      StateRewarmed,
@@ -162,17 +184,55 @@ func (m *Manager) get(ctx context.Context, key Key, baseURL, email, password str
 				SessionAge: time.Since(e.warmedAt),
 			}, nil
 		}
+		slog.Warn("cached moodle session no longer alive; refreshing",
+			"user_id", key.UserID, "moodle_id", key.MoodleID, "base_url", baseURL, "auth_mode", authMode, "err", err)
+		if len(persistedCookies) == 0 {
+			persistedCookies = e.sess.ExportCookies()
+		}
 	}
 
-	sess, err := m.client.NewSession(baseURL)
+	sess, err := m.client.NewSessionWithCookies(baseURL, persistedCookies)
 	if err != nil {
 		return nil, err
 	}
+
+	// If we have persisted cookies (from browser sign-in or an earlier login),
+	// try to reuse or silently SAML-relay them before attempting password login.
+	if len(persistedCookies) > 0 {
+		lat, rerr := sess.TryReloginFromCookies(ctx)
+		if rerr == nil {
+			warmedAt := m.Put(key, sess)
+			if onCookiesUpdated != nil {
+				onCookiesUpdated(sess.ExportCookies())
+			}
+			return &Result{
+				Session:      sess,
+				State:        StateRewarmed,
+				WarmedAt:     warmedAt,
+				LoginLatency: lat,
+			}, nil
+		}
+		cnt, names := sess.CookieSummary()
+		slog.Warn("persisted moodle cookies could not re-authenticate",
+			"user_id", key.UserID, "moodle_id", key.MoodleID, "base_url", baseURL,
+			"auth_mode", authMode, "cookie_count", cnt, "cookie_names", names, "err", rerr)
+		if authMode == "browser" || password == "" {
+			return nil, rerr
+		}
+	} else if authMode == "browser" {
+		slog.Warn("browser moodle has no saved session cookies",
+			"user_id", key.UserID, "moodle_id", key.MoodleID, "base_url", baseURL)
+		return nil, moodle.ErrBrowserSessionExpired
+	}
+
 	lat, err := sess.Login(ctx, email, password)
 	if err != nil {
 		return nil, err
 	}
 	warmedAt := m.Put(key, sess)
+	if onCookiesUpdated != nil {
+		onCookiesUpdated(sess.ExportCookies())
+	}
 	return &Result{
 		Session:      sess,
 		State:        StateLoggedIn,
@@ -348,7 +408,12 @@ func (m *Manager) MaintainOnce(ctx context.Context) {
 			if err == nil && alive {
 				cur.verifiedAt = time.Now().UTC()
 			} else if err == nil && !alive {
+				slog.Warn("keep-alive moodle session expired; evicting",
+					"user_id", p.key.UserID, "moodle_id", p.key.MoodleID, "base_url", p.sess.BaseURL)
 				delete(m.entries, p.key)
+			} else if err != nil {
+				slog.Warn("keep-alive moodle probe error",
+					"user_id", p.key.UserID, "moodle_id", p.key.MoodleID, "base_url", p.sess.BaseURL, "err", err)
 			}
 		}
 		m.mu.Unlock()

@@ -106,6 +106,7 @@ func New(cfg config.Config, st *store.Store, key []byte, svc *att.Service) *Serv
 	mux.HandleFunc("POST /api/moodles", s.requireUser(s.limitUser(s.warmLimit, s.handleAddMoodle)))
 	mux.HandleFunc("PUT /api/moodles/{id}", s.requireUser(s.limitUser(s.warmLimit, s.handleUpdateMoodle)))
 	mux.HandleFunc("DELETE /api/moodles/{id}", s.requireUser(s.handleDeleteMoodle))
+	mux.HandleFunc("POST /api/moodles/{id}/session", s.requireUser(s.limitUser(s.warmLimit, s.handleImportMoodleSession)))
 	mux.HandleFunc("DELETE /api/moodles/{id}/session", s.requireUser(s.handleRevokeMoodleSession))
 
 	mux.HandleFunc("POST /api/warm", s.requireUser(s.limitUser(s.warmLimit, s.handleWarm)))
@@ -187,9 +188,10 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 				"POST   /api/auth/login {email,password} -> {token,expires_in,user}",
 				"POST   /api/auth/logout -> 204",
 				"GET    /api/moodles -> {moodles:[...]}",
-				"POST   /api/moodles {url,name?,moodle_email,moodle_password,skip_verify?}",
+				"POST   /api/moodles {url,name?,moodle_email?,moodle_password?,auth_mode?,cookies?,skip_verify?}",
 				"PUT    /api/moodles/{id} {name?,moodle_email?,moodle_password?,skip_verify?}",
 				"DELETE /api/moodles/{id} -> 204",
+				"POST   /api/moodles/{id}/session {cookies,name?,moodle_email?} -> moodle",
 				"DELETE /api/moodles/{id}/session -> 204",
 				"POST   /api/warm {moodle_id?,moodle_url?} -> {warmed:[...]}",
 				"POST   /api/attendance/mark {link,moodle_id?} -> SSE stream (step + result)",

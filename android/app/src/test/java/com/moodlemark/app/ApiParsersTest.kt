@@ -34,7 +34,9 @@ class ApiParsersTest {
                   "id": 12,
                   "url": "https://moodle.cs.huji.ac.il",
                   "name": "CS Moodle",
-                  "moodle_email": "alice@mail.huji.ac.il",
+                  "moodle_email": "",
+                  "auth_mode": "browser",
+                  "has_saved_session": true,
                   "session_state": "ready",
                   "warmed_at": "2026-12-28T09:58:00Z",
                   "last_error": "",
@@ -45,6 +47,8 @@ class ApiParsersTest {
                   "url": "https://moodle.example.edu",
                   "name": "",
                   "moodle_email": "bob@example.edu",
+                  "auth_mode": "password",
+                  "has_saved_session": false,
                   "session_state": "none",
                   "warmed_at": "",
                   "last_error": "Invalid password",
@@ -57,10 +61,13 @@ class ApiParsersTest {
         assertEquals(2, list.size)
         assertEquals("CS Moodle", list[0].displayName)
         assertTrue(list[0].isReady)
+        assertTrue(list[0].isBrowserAuth)
+        assertTrue(list[0].hasSavedSession)
         assertFalse(list[0].hasError)
 
         assertEquals("moodle.example.edu", list[1].displayName)
         assertFalse(list[1].isReady)
+        assertFalse(list[1].isBrowserAuth)
         assertTrue(list[1].hasError)
         assertEquals("bad_credentials", list[1].lastErrorCode)
     }

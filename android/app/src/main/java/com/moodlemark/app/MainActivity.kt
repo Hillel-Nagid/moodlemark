@@ -50,9 +50,29 @@ class MainActivity : AppCompatActivity() {
     private val historyAdapter = HistoryAdapter()
 
     private var isSignUpMode = false
+    private var setupIsBrowserMode = true
     private var moodles: List<MoodleConnection> = emptyList()
     private var moodlesLoadedOnce = false
     private var lastFinishedMarkKey: String? = null
+    private var activeMoodleFormDialog: BottomSheetDialog? = null
+
+    private val browserLoginLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode != RESULT_OK) return@registerForActivityResult
+            val data = result.data ?: return@registerForActivityResult
+            val moodleId = data.getLongExtra(MoodleBrowserLoginActivity.RESULT_MOODLE_ID, -1L)
+            val resolvedUrl = data.getStringExtra(MoodleBrowserLoginActivity.RESULT_RESOLVED_URL).orEmpty()
+            val name = data.getStringExtra(MoodleBrowserLoginActivity.RESULT_MOODLE_NAME).orEmpty()
+            val email = data.getStringExtra(MoodleBrowserLoginActivity.RESULT_MOODLE_EMAIL).orEmpty()
+            val cookies = MoodleBrowserLoginActivity.parseResultCookies(
+                data.getStringExtra(MoodleBrowserLoginActivity.RESULT_COOKIES_JSON),
+            )
+            if (cookies.isEmpty()) {
+                showSnack("No Moodle session cookies were captured. Please try signing in again.")
+                return@registerForActivityResult
+            }
+            submitBrowserSession(moodleId, resolvedUrl, name, email, cookies)
+        }
 
     private val notifPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -207,6 +227,19 @@ class MainActivity : AppCompatActivity() {
                 false
             }
         }
+        binding.setupAuthModeToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            setupIsBrowserMode = checkedId == R.id.setupModeBrowserBtn
+            renderSetupAuthMode()
+        }
+        binding.setupMoodleName.setOnEditorActionListener { _, actionId, _ ->
+            if (setupIsBrowserMode && actionId == EditorInfo.IME_ACTION_DONE) {
+                submitOnboardingMoodle()
+                true
+            } else {
+                false
+            }
+        }
         binding.setupMoodlePassword.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_DONE) {
                 submitOnboardingMoodle()
@@ -215,21 +248,54 @@ class MainActivity : AppCompatActivity() {
                 false
             }
         }
+        binding.setupBrowserFallbackBtn.setOnClickListener {
+            val url = Api.normalizeUrl(binding.setupMoodleUrl.text?.toString().orEmpty())
+            val name = binding.setupMoodleName.text?.toString()?.trim().orEmpty()
+            val email = binding.setupMoodleEmail.text?.toString()?.trim().orEmpty()
+            if (Api.isValidHttpUrl(url)) {
+                launchBrowserLogin(moodleUrl = url, moodleName = name, moodleEmail = email)
+            }
+        }
         binding.setupSubmitButton.setOnClickListener { submitOnboardingMoodle() }
+        renderSetupAuthMode()
+    }
+
+    private fun renderSetupAuthMode() {
+        binding.setupPasswordFields.visibility = if (setupIsBrowserMode) View.GONE else View.VISIBLE
+        binding.setupSecurityNote.text = getString(
+            if (setupIsBrowserMode) R.string.browser_signin_note else R.string.encryption_note
+        )
+        binding.setupSubmitButton.text = getString(
+            if (setupIsBrowserMode) R.string.action_continue_browser else R.string.action_connect_verify
+        )
+        binding.setupErrorText.visibility = View.GONE
+        binding.setupBrowserFallbackBtn.visibility = View.GONE
     }
 
     private fun submitOnboardingMoodle() {
         val url = Api.normalizeUrl(binding.setupMoodleUrl.text?.toString().orEmpty())
         val name = binding.setupMoodleName.text?.toString()?.trim().orEmpty()
-        val email = binding.setupMoodleEmail.text?.toString()?.trim().orEmpty()
-        val password = binding.setupMoodlePassword.text?.toString().orEmpty()
 
-        if (url.isEmpty() || email.isEmpty() || password.isEmpty()) {
-            showSetupError(getString(R.string.error_moodle_fields_required))
+        if (url.isEmpty()) {
+            showSetupError(getString(R.string.error_moodle_url_required))
             return
         }
         if (!Api.isValidHttpUrl(url)) {
             showSetupError(getString(R.string.error_invalid_url))
+            return
+        }
+
+        if (setupIsBrowserMode) {
+            binding.setupErrorText.visibility = View.GONE
+            binding.setupBrowserFallbackBtn.visibility = View.GONE
+            launchBrowserLogin(moodleUrl = url, moodleName = name)
+            return
+        }
+
+        val email = binding.setupMoodleEmail.text?.toString()?.trim().orEmpty()
+        val password = binding.setupMoodlePassword.text?.toString().orEmpty()
+        if (email.isEmpty() || password.isEmpty()) {
+            showSetupError(getString(R.string.error_moodle_fields_required))
             return
         }
 
@@ -240,6 +306,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         binding.setupErrorText.visibility = View.GONE
+        binding.setupBrowserFallbackBtn.visibility = View.GONE
         setSetupLoading(true)
 
         lifecycleScope.launch {
@@ -259,7 +326,10 @@ class MainActivity : AppCompatActivity() {
                 if (e.isUnauthorized) {
                     handleUnauthorized()
                 } else {
-                    showSetupError(e.message)
+                    showSetupError(
+                        e.message,
+                        suggestBrowser = e.errorCode == "captcha_required" || e.errorCode == "mfa_required",
+                    )
                 }
             } catch (e: Exception) {
                 showSetupError(e.message ?: "Could not connect Moodle")
@@ -269,15 +339,110 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setSetupLoading(loading: Boolean) {
-        binding.setupSubmitButton.isEnabled = !loading
-        binding.setupSubmitButton.text = if (loading) "" else getString(R.string.action_connect_verify)
-        binding.setupProgress.visibility = if (loading) View.VISIBLE else View.GONE
+    private fun launchBrowserLogin(
+        moodleUrl: String,
+        moodleId: Long = -1L,
+        moodleName: String = "",
+        moodleEmail: String = "",
+    ) {
+        val intent = MoodleBrowserLoginActivity.createIntent(
+            context = this,
+            moodleUrl = moodleUrl,
+            moodleId = moodleId,
+            moodleName = moodleName,
+            moodleEmail = moodleEmail,
+        )
+        browserLoginLauncher.launch(intent)
     }
 
-    private fun showSetupError(msg: String) {
+    private fun submitBrowserSession(
+        moodleId: Long,
+        resolvedUrl: String,
+        name: String,
+        email: String,
+        cookies: List<BrowserCookie>,
+    ) {
+        val server = Prefs.serverUrl(this)
+        val token = Prefs.token(this)
+        if (token.isNullOrBlank()) {
+            handleUnauthorized()
+            return
+        }
+        val onOnboarding = binding.onboardingContainer.visibility == View.VISIBLE
+        if (onOnboarding) {
+            binding.setupErrorText.visibility = View.GONE
+            binding.setupBrowserFallbackBtn.visibility = View.GONE
+            setSetupLoading(true)
+        } else {
+            setPrepareLoading(true)
+        }
+
+        lifecycleScope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    if (moodleId > 0L) {
+                        Api.importMoodleSession(
+                            serverUrl = server,
+                            token = token,
+                            moodleId = moodleId,
+                            cookies = cookies,
+                            name = name.ifBlank { null },
+                            moodleEmail = email.ifBlank { null },
+                        )
+                    } else {
+                        Api.addBrowserMoodle(
+                            serverUrl = server,
+                            token = token,
+                            url = resolvedUrl,
+                            name = name.ifBlank { null },
+                            moodleEmail = email.ifBlank { null },
+                            cookies = cookies,
+                        )
+                    }
+                }
+                activeMoodleFormDialog?.dismiss()
+                activeMoodleFormDialog = null
+                Prefs.setSelectedMoodleId(this@MainActivity, saved.id)
+                if (moodles.isEmpty()) {
+                    moodles = listOf(saved)
+                    moodlesLoadedOnce = true
+                }
+                renderTopLevelScreen()
+                renderActiveMoodle()
+                refreshAllData()
+                showSnack("${saved.displayName} connected and ready.")
+                consumePendingShareIfReady()
+            } catch (e: ApiException) {
+                if (e.isUnauthorized) {
+                    handleUnauthorized()
+                } else if (onOnboarding) {
+                    showSetupError(e.message)
+                } else {
+                    showSnack(e.message)
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: "Could not verify browser session"
+                if (onOnboarding) showSetupError(msg) else showSnack(msg)
+            } finally {
+                if (onOnboarding) setSetupLoading(false) else setPrepareLoading(false)
+            }
+        }
+    }
+
+    private fun setSetupLoading(loading: Boolean) {
+        binding.setupSubmitButton.isEnabled = !loading
+        binding.setupSubmitButton.text = if (loading) "" else getString(
+            if (setupIsBrowserMode) R.string.action_continue_browser else R.string.action_connect_verify
+        )
+        binding.setupProgress.visibility = if (loading) View.VISIBLE else View.GONE
+        binding.setupModeBrowserBtn.isEnabled = !loading
+        binding.setupModePasswordBtn.isEnabled = !loading
+    }
+
+    private fun showSetupError(msg: String, suggestBrowser: Boolean = false) {
         binding.setupErrorText.text = msg
         binding.setupErrorText.visibility = View.VISIBLE
+        binding.setupBrowserFallbackBtn.visibility = if (suggestBrowser) View.VISIBLE else View.GONE
     }
 
     // ==================== DAILY HOME WORKSPACE ====================
@@ -392,6 +557,23 @@ class MainActivity : AppCompatActivity() {
                     else showManageMoodlesSheet()
                 }
             }
+            MarkAlerts.RecoveryAction.BROWSER_SIGN_IN -> {
+                binding.markResultActionBtn.visibility = View.VISIBLE
+                binding.markResultActionBtn.text = getString(R.string.action_sign_in_browser)
+                binding.markResultActionBtn.setOnClickListener {
+                    val active = activeMoodle()
+                    if (active != null) {
+                        launchBrowserLogin(
+                            moodleUrl = active.url,
+                            moodleId = active.id,
+                            moodleName = active.name,
+                            moodleEmail = active.moodleEmail,
+                        )
+                    } else {
+                        showMoodleFormSheet(editing = null)
+                    }
+                }
+            }
             MarkAlerts.RecoveryAction.ADD_MOODLE -> {
                 binding.markResultActionBtn.visibility = View.VISIBLE
                 binding.markResultActionBtn.text = getString(R.string.action_add_moodle)
@@ -440,7 +622,12 @@ class MainActivity : AppCompatActivity() {
         }
         binding.activeMoodleCard.visibility = View.VISIBLE
         binding.activeMoodleName.text = active.displayName
-        binding.activeMoodleEmail.text = active.moodleEmail.ifBlank { MoodleConnection.hostOf(active.url) }
+        val host = MoodleConnection.hostOf(active.url)
+        binding.activeMoodleEmail.text = when {
+            active.moodleEmail.isNotBlank() -> active.moodleEmail
+            active.isBrowserAuth && host.isNotBlank() -> getString(R.string.browser_auth_subtitle, host)
+            else -> host
+        }
         binding.moodleManageHint.text = if (moodles.size > 1) {
             getString(R.string.manage_moodles_count, moodles.size)
         } else {
@@ -496,7 +683,20 @@ class MainActivity : AppCompatActivity() {
                 val warmed = withContext(Dispatchers.IO) { Api.warm(server, token, active.id) }
                 val first = warmed.firstOrNull()
                 if (first != null && first.error.isNotBlank()) {
-                    showSnack(first.error)
+                    if (first.code == "browser_signin_required" ||
+                        first.code == "captcha_required" ||
+                        first.code == "mfa_required"
+                    ) {
+                        showSnack("Sign in through your university page to refresh ${active.displayName}.")
+                        launchBrowserLogin(
+                            moodleUrl = active.url,
+                            moodleId = active.id,
+                            moodleName = active.name,
+                            moodleEmail = active.moodleEmail,
+                        )
+                    } else {
+                        showSnack(first.error)
+                    }
                 } else {
                     showSnack("Session ready for ${active.displayName}.")
                 }
@@ -689,6 +889,15 @@ class MainActivity : AppCompatActivity() {
                 renderActiveMoodle()
                 dialog.dismiss()
             },
+            onBrowserSignIn = { moodle ->
+                dialog.dismiss()
+                launchBrowserLogin(
+                    moodleUrl = moodle.url,
+                    moodleId = moodle.id,
+                    moodleName = moodle.name,
+                    moodleEmail = moodle.moodleEmail,
+                )
+            },
             onEdit = { moodle ->
                 dialog.dismiss()
                 showMoodleFormSheet(editing = moodle)
@@ -766,6 +975,12 @@ class MainActivity : AppCompatActivity() {
         val dialog = BottomSheetDialog(this)
         val sb = SheetMoodleFormBinding.inflate(layoutInflater)
         dialog.setContentView(sb.root)
+        activeMoodleFormDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeMoodleFormDialog === dialog) activeMoodleFormDialog = null
+        }
+
+        var isBrowserMode = editing?.isBrowserAuth ?: true
 
         if (editing != null) {
             sb.moodleFormTitle.text = getString(R.string.edit_moodle_title)
@@ -775,28 +990,134 @@ class MainActivity : AppCompatActivity() {
             sb.formMoodleName.setText(editing.name)
             sb.formMoodleEmail.setText(editing.moodleEmail)
             sb.formMoodlePasswordLayout.hint = getString(R.string.moodle_password_optional_hint)
-            sb.formSubmitButton.text = getString(R.string.action_save_verify)
+            sb.formAuthModeToggle.check(
+                if (isBrowserMode) R.id.formModeBrowserBtn else R.id.formModePasswordBtn
+            )
         } else {
             sb.moodleFormTitle.text = getString(R.string.add_moodle_title)
-            sb.formSubmitButton.text = getString(R.string.action_connect_verify)
+            sb.formAuthModeToggle.check(R.id.formModeBrowserBtn)
+        }
+
+        fun renderFormMode() {
+            sb.formPasswordFields.visibility = if (isBrowserMode) View.GONE else View.VISIBLE
+            sb.formSecurityNote.text = getString(
+                if (isBrowserMode) R.string.browser_signin_note else R.string.encryption_note
+            )
+            sb.formSubmitButton.text = when {
+                isBrowserMode && editing != null -> getString(R.string.action_refresh_browser_signin)
+                isBrowserMode -> getString(R.string.action_continue_browser)
+                editing != null -> getString(R.string.action_save_verify)
+                else -> getString(R.string.action_connect_verify)
+            }
+            sb.formErrorText.visibility = View.GONE
+            if (isBrowserMode && editing != null && editing.isBrowserAuth) {
+                sb.formBrowserFallbackBtn.text = getString(R.string.action_save_changes)
+                sb.formBrowserFallbackBtn.visibility = View.VISIBLE
+            } else {
+                sb.formBrowserFallbackBtn.text = getString(R.string.action_browser_signin_instead)
+                sb.formBrowserFallbackBtn.visibility = View.GONE
+            }
         }
 
         fun setLoading(loading: Boolean) {
             sb.formSubmitButton.isEnabled = !loading
-            sb.formSubmitButton.text = if (loading) "" else getString(
-                if (editing != null) R.string.action_save_verify else R.string.action_connect_verify
-            )
+            sb.formModeBrowserBtn.isEnabled = !loading
+            sb.formModePasswordBtn.isEnabled = !loading
+            sb.formBrowserFallbackBtn.isEnabled = !loading
+            sb.formSubmitButton.text = if (loading) "" else when {
+                isBrowserMode && editing != null -> getString(R.string.action_refresh_browser_signin)
+                isBrowserMode -> getString(R.string.action_continue_browser)
+                editing != null -> getString(R.string.action_save_verify)
+                else -> getString(R.string.action_connect_verify)
+            }
             sb.formProgress.visibility = if (loading) View.VISIBLE else View.GONE
         }
 
-        fun showErr(msg: String) {
+        fun showErr(msg: String, suggestBrowser: Boolean = false) {
             sb.formErrorText.text = msg
             sb.formErrorText.visibility = View.VISIBLE
+            if (suggestBrowser) {
+                sb.formBrowserFallbackBtn.text = getString(R.string.action_browser_signin_instead)
+                sb.formBrowserFallbackBtn.visibility = View.VISIBLE
+            }
+        }
+
+        sb.formAuthModeToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            isBrowserMode = checkedId == R.id.formModeBrowserBtn
+            renderFormMode()
+        }
+        renderFormMode()
+
+        sb.formBrowserFallbackBtn.setOnClickListener {
+            val url = Api.normalizeUrl(sb.formMoodleUrl.text?.toString().orEmpty())
+            val name = sb.formMoodleName.text?.toString()?.trim().orEmpty()
+            val email = sb.formMoodleEmail.text?.toString()?.trim().orEmpty()
+
+            if (isBrowserMode && editing != null && editing.isBrowserAuth) {
+                val server = Prefs.serverUrl(this)
+                val token = Prefs.token(this) ?: return@setOnClickListener
+                setLoading(true)
+                lifecycleScope.launch {
+                    try {
+                        val saved = withContext(Dispatchers.IO) {
+                            Api.updateMoodle(
+                                serverUrl = server,
+                                token = token,
+                                moodleId = editing.id,
+                                name = name.ifBlank { null },
+                                moodleEmail = null,
+                                moodlePassword = null,
+                            )
+                        }
+                        dialog.dismiss()
+                        showSnack("${saved.displayName} updated.")
+                        refreshMoodles()
+                    } catch (e: ApiException) {
+                        if (e.isUnauthorized) {
+                            dialog.dismiss()
+                            handleUnauthorized()
+                        } else {
+                            showErr(e.message)
+                        }
+                    } catch (e: Exception) {
+                        showErr(e.message ?: "Could not save changes")
+                    } finally {
+                        setLoading(false)
+                    }
+                }
+            } else if (Api.isValidHttpUrl(url)) {
+                launchBrowserLogin(
+                    moodleUrl = url,
+                    moodleId = editing?.id ?: -1L,
+                    moodleName = name,
+                    moodleEmail = email,
+                )
+            }
         }
 
         sb.formSubmitButton.setOnClickListener {
             val url = Api.normalizeUrl(sb.formMoodleUrl.text?.toString().orEmpty())
             val name = sb.formMoodleName.text?.toString()?.trim().orEmpty()
+
+            if (isBrowserMode) {
+                if (url.isEmpty()) {
+                    showErr(getString(R.string.error_moodle_url_required))
+                    return@setOnClickListener
+                }
+                if (!Api.isValidHttpUrl(url)) {
+                    showErr(getString(R.string.error_invalid_url))
+                    return@setOnClickListener
+                }
+                launchBrowserLogin(
+                    moodleUrl = url,
+                    moodleId = editing?.id ?: -1L,
+                    moodleName = name,
+                    moodleEmail = editing?.moodleEmail.orEmpty(),
+                )
+                return@setOnClickListener
+            }
+
             val email = sb.formMoodleEmail.text?.toString()?.trim().orEmpty()
             val password = sb.formMoodlePassword.text?.toString().orEmpty()
 
@@ -822,6 +1143,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             sb.formErrorText.visibility = View.GONE
+            sb.formBrowserFallbackBtn.visibility = View.GONE
             setLoading(true)
 
             lifecycleScope.launch {
@@ -849,7 +1171,10 @@ class MainActivity : AppCompatActivity() {
                         dialog.dismiss()
                         handleUnauthorized()
                     } else {
-                        showErr(e.message)
+                        showErr(
+                            e.message,
+                            suggestBrowser = e.errorCode == "captcha_required" || e.errorCode == "mfa_required",
+                        )
                     }
                 } catch (e: Exception) {
                     showErr(e.message ?: "Could not save Moodle")

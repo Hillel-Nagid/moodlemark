@@ -2,7 +2,6 @@ package com.moodlemark.app
 
 import java.time.Duration
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -39,7 +38,7 @@ object TimeFormat {
             seconds < 3600 -> "${seconds / 60}m ago"
             else -> {
                 val zdt = instant.atZone(zone)
-                val today = LocalDate.ofInstant(now, zone)
+                val today = now.atZone(zone).toLocalDate()
                 when (zdt.toLocalDate()) {
                     today -> TIME_FMT.format(zdt)
                     today.minusDays(1) -> "Yesterday"

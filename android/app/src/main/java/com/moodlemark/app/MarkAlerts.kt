@@ -8,7 +8,7 @@ object MarkAlerts {
 
     enum class Tone { SUCCESS, WARNING, ERROR }
 
-    enum class RecoveryAction { NONE, SCAN_AGAIN, UPDATE_CREDENTIALS, ADD_MOODLE }
+    enum class RecoveryAction { NONE, SCAN_AGAIN, UPDATE_CREDENTIALS, BROWSER_SIGN_IN, ADD_MOODLE }
 
     data class Alert(
         val tone: Tone,
@@ -72,8 +72,22 @@ object MarkAlerts {
             "mfa_required" -> Alert(
                 tone = Tone.WARNING,
                 title = "Extra verification required",
-                subtitle = "${prefix}Your Moodle asked for two-factor verification that cannot run automatically.",
-                action = RecoveryAction.UPDATE_CREDENTIALS,
+                subtitle = "${prefix}Your Moodle asked for a one-time code. Sign in with the in-app browser to verify.",
+                action = RecoveryAction.BROWSER_SIGN_IN,
+            )
+
+            "captcha_required" -> Alert(
+                tone = Tone.WARNING,
+                title = "Browser sign-in required",
+                subtitle = "${prefix}Your university login uses CAPTCHA. Sign in with the in-app browser instead.",
+                action = RecoveryAction.BROWSER_SIGN_IN,
+            )
+
+            "browser_signin_required" -> Alert(
+                tone = Tone.WARNING,
+                title = "Moodle session expired",
+                subtitle = "${prefix}Sign in again with the in-app browser to refresh your session.",
+                action = RecoveryAction.BROWSER_SIGN_IN,
             )
 
             "password_required" -> Alert(
@@ -131,6 +145,24 @@ object MarkAlerts {
             subtitle = message.ifBlank { "Your Moodle email or password was rejected." },
             action = RecoveryAction.UPDATE_CREDENTIALS,
         )
+        "mfa_required" -> Alert(
+            tone = Tone.WARNING,
+            title = "Extra verification required",
+            subtitle = message.ifBlank { "Sign in with the in-app browser to complete two-factor verification." },
+            action = RecoveryAction.BROWSER_SIGN_IN,
+        )
+        "captcha_required" -> Alert(
+            tone = Tone.WARNING,
+            title = "Browser sign-in required",
+            subtitle = message.ifBlank { "Your university login uses CAPTCHA. Sign in with the in-app browser instead." },
+            action = RecoveryAction.BROWSER_SIGN_IN,
+        )
+        "browser_signin_required" -> Alert(
+            tone = Tone.WARNING,
+            title = "Moodle session expired",
+            subtitle = message.ifBlank { "Sign in again with the in-app browser to refresh your session." },
+            action = RecoveryAction.BROWSER_SIGN_IN,
+        )
         "moodle_not_configured" -> Alert(
             tone = Tone.WARNING,
             title = "Moodle not connected",
@@ -167,6 +199,8 @@ object MarkAlerts {
         "window_expired" -> "QR code expired"
         "bad_credentials" -> "Sign-in failed"
         "mfa_required" -> "Verification required"
+        "captcha_required" -> "Browser sign-in needed"
+        "browser_signin_required" -> "Session expired"
         "password_required" -> "Password required"
         "moodle_not_configured" -> "Moodle not connected"
         "moodle_unreachable" -> "Moodle unreachable"

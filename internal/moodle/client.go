@@ -9,9 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"regexp"
 	"strings"
@@ -30,9 +30,58 @@ var (
 	ErrLoginFailed = errors.New("moodle login failed")
 	// ErrBadCredentials means the Moodle server rejected email/password.
 	ErrBadCredentials = errors.New("moodle rejected the credentials")
+	// ErrCaptchaRequired means the login page is protected by a CAPTCHA/anti-bot gate.
+	ErrCaptchaRequired = errors.New("moodle login is protected by CAPTCHA and requires browser sign-in")
+	// ErrBrowserSessionExpired means a browser-authenticated session expired and must be refreshed interactively.
+	ErrBrowserSessionExpired = errors.New("browser moodle session expired and requires signing in again")
 	// ErrPrivateAddress means the target host resolves to a blocked local/private IP.
 	ErrPrivateAddress = errors.New("moodle target host is a private or local network address")
 )
+
+// LoginError wraps a sentinel login failure with structured diagnostics for
+// server-side logging and clearer student-facing error reporting. It never
+// stores passwords, tokens, or raw cookie values.
+type LoginError struct {
+	Cause       error
+	Stage       string
+	FinalURL    string
+	StatusCode  int
+	PageError   string
+	HasCaptcha  bool
+	HasOTP      bool
+	FormsFound  int
+	BodyExcerpt string
+}
+
+func (e *LoginError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.PageError != "" {
+		return fmt.Sprintf("%s (%s)", e.Cause.Error(), e.PageError)
+	}
+	return e.Cause.Error()
+}
+
+func (e *LoginError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+// scrubURL strips query parameters and fragments from URLs before logging so
+// sensitive tokens/AuthState values are never written to logs.
+func scrubURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.User = nil
+	return u.String()
+}
 
 const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -190,24 +239,32 @@ type Response struct {
 	Latency    time.Duration
 }
 
-// Session is a Moodle browser session: a cookie jar plus the shared
+// Session is a Moodle browser session: a persistent cookie jar plus the shared
 // keep-alive transport for its host.
 type Session struct {
 	BaseURL string
 	Origin  string
-	jar     http.CookieJar
+	jar     *PersistentJar
 	hc      *http.Client
 	client  *Client
 }
 
 func (c *Client) NewSession(baseURL string) (*Session, error) {
+	return c.NewSessionWithCookies(baseURL, nil)
+}
+
+// NewSessionWithCookies creates a Moodle session pre-seeded with persisted cookies.
+func (c *Client) NewSessionWithCookies(baseURL string, cookies []StoredCookie) (*Session, error) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if err := c.ValidateURL(baseURL); err != nil {
 		return nil, err
 	}
-	jar, err := cookiejar.New(nil)
+	jar, err := NewPersistentJar()
 	if err != nil {
 		return nil, err
+	}
+	if len(cookies) > 0 {
+		jar.Import(cookies)
 	}
 	return &Session{
 		BaseURL: baseURL,
@@ -228,6 +285,22 @@ func (c *Client) NewSession(baseURL string) (*Session, error) {
 			},
 		},
 	}, nil
+}
+
+// ExportCookies returns a snapshot of all non-expired cookies held by this session.
+func (s *Session) ExportCookies() []StoredCookie {
+	if s == nil || s.jar == nil {
+		return nil
+	}
+	return s.jar.Export()
+}
+
+// CookieSummary returns safe cookie metadata (count and host:name list) for logging.
+func (s *Session) CookieSummary() (int, []string) {
+	if s == nil || s.jar == nil {
+		return 0, nil
+	}
+	return s.jar.Summary()
 }
 
 func (s *Session) Get(ctx context.Context, rawurl string) (*Response, error) {
@@ -380,7 +453,31 @@ func (s *Session) Login(ctx context.Context, email, password string) (time.Durat
 	loginURL := s.BaseURL + "/login/index.php"
 	page, err := s.Get(ctx, loginURL)
 	if err != nil {
+		slog.Warn("moodle login page fetch failed",
+			"base_url", s.BaseURL, "login_url", loginURL, "err", err)
 		return 0, fmt.Errorf("fetch login page: %w", err)
+	}
+	// Some university Moodles redirect the root URL to a year subpath (e.g.
+	// https://moodle.huji.ac.il/ -> /2026-27/) while returning 404/500 on
+	// root /login/index.php. Follow the root once if /login/index.php errored.
+	if page.StatusCode >= 400 {
+		slog.Warn("moodle /login/index.php returned error status; probing base url",
+			"base_url", s.BaseURL, "status", page.StatusCode, "final_url", scrubURL(page.FinalURL))
+		if rootPage, rerr := s.Get(ctx, s.BaseURL+"/"); rerr == nil && rootPage.StatusCode < 400 {
+			if IsLoginPage(rootPage) {
+				page = rootPage
+			} else if resolved := deriveMoodleLoginURL(rootPage.FinalURL); resolved != "" && resolved != loginURL {
+				if p2, err2 := s.Get(ctx, resolved); err2 == nil && p2.StatusCode < 400 {
+					page = p2
+					loginURL = resolved
+				}
+			}
+		}
+	}
+	if page.StatusCode >= 400 {
+		le := buildLoginError(ErrLoginFailed, "fetch_login", page)
+		logLoginError(s.BaseURL, le)
+		return 0, le
 	}
 	if !IsLoginPage(page) {
 		// Might already have redirected into an authenticated session.
@@ -389,7 +486,7 @@ func (s *Session) Login(ctx context.Context, email, password string) (time.Durat
 		}
 	}
 	if tok, ok := extractLoginToken(page.Body); ok && strings.Contains(strings.ToLower(page.Body), `type="password"`) {
-		if err := s.loginStandard(ctx, tok, loginURL, email, password); err != nil {
+		if err := s.loginStandard(ctx, tok, page.FinalURL, email, password); err != nil {
 			return 0, err
 		}
 		return time.Since(start), nil
@@ -400,14 +497,68 @@ func (s *Session) Login(ctx context.Context, email, password string) (time.Durat
 	return time.Since(start), nil
 }
 
+// TryReloginFromCookies attempts to establish or refresh a Moodle session using
+// ONLY the cookies already in the jar (MoodleSession, IdP session, or SAML
+// auto-relay) without posting credentials.
+func (s *Session) TryReloginFromCookies(ctx context.Context) (time.Duration, error) {
+	start := time.Now()
+	if alive, err := s.IsAlive(ctx); err == nil && alive {
+		return time.Since(start), nil
+	}
+	page, err := s.Get(ctx, s.BaseURL+"/login/index.php")
+	if err != nil {
+		return 0, fmt.Errorf("fetch login page for cookie refresh: %w", err)
+	}
+	if page.StatusCode >= 400 {
+		if rootPage, rerr := s.Get(ctx, s.BaseURL+"/"); rerr == nil && rootPage.StatusCode < 400 {
+			page = rootPage
+		}
+	}
+	resp := page
+	for hop := 0; hop < 8; hop++ {
+		action, values, ok := findRelayForm(resp.FinalURL, resp.Body)
+		if !ok {
+			break
+		}
+		resp, err = s.do(ctx, http.MethodPost, action, values, resp.FinalURL)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if alive, err := s.IsAlive(ctx); err == nil && alive {
+		return time.Since(start), nil
+	}
+	le := buildLoginError(ErrBrowserSessionExpired, "cookie_refresh", resp)
+	logLoginError(s.BaseURL, le)
+	return 0, le
+}
+
+func deriveMoodleLoginURL(finalURL string) string {
+	u, err := url.Parse(strings.TrimSpace(finalURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	p := strings.TrimRight(u.Path, "/")
+	for _, suffix := range []string{"/login/index.php", "/my", "/index.php"} {
+		if strings.HasSuffix(strings.ToLower(p), suffix) {
+			p = p[:len(p)-len(suffix)]
+			break
+		}
+	}
+	u.Path = p + "/login/index.php"
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
 func assertLoginOK(r *Response) error {
 	if !IsLoginPage(r) {
 		return nil
 	}
 	if badCredsRe.MatchString(r.Body) {
-		return ErrBadCredentials
+		return buildLoginError(ErrBadCredentials, "standard_post", r)
 	}
-	return ErrLoginFailed
+	return buildLoginError(ErrLoginFailed, "standard_post", r)
 }
 
 // IsAlive verifies the session is still authenticated by loading /my/.

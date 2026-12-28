@@ -4,6 +4,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -36,7 +37,11 @@ object Api {
             .build()
     }
 
-    fun normalizeUrl(raw: String): String = raw.trim().trimEnd('/')
+    fun normalizeUrl(raw: String): String {
+        val trimmed = raw.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.contains("://")) trimmed else "https://$trimmed"
+    }
 
     fun isValidHttpUrl(raw: String): Boolean {
         val u = normalizeUrl(raw)
@@ -122,6 +127,76 @@ object Api {
                 throw apiError(resp.code, text, "Could not connect Moodle")
             }
             return ApiParsers.parseMoodle(JSONObject(text))
+        }
+    }
+
+    /** Connects a Moodle site using cookies captured from the in-app browser (no password stored). */
+    fun addBrowserMoodle(
+        serverUrl: String,
+        token: String,
+        url: String,
+        name: String?,
+        moodleEmail: String?,
+        cookies: List<BrowserCookie>,
+    ): MoodleConnection {
+        val body = JSONObject().apply {
+            put("url", normalizeUrl(url))
+            if (!name.isNullOrBlank()) put("name", name.trim())
+            if (!moodleEmail.isNullOrBlank()) put("moodle_email", moodleEmail.trim())
+            put("auth_mode", "browser")
+            put("cookies", cookiesToJson(cookies))
+        }
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles")
+            .header("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody(JSON))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not verify browser session with Moodle")
+            }
+            return ApiParsers.parseMoodle(JSONObject(text))
+        }
+    }
+
+    /** Uploads refreshed browser cookies for an existing Moodle connection. */
+    fun importMoodleSession(
+        serverUrl: String,
+        token: String,
+        moodleId: Long,
+        cookies: List<BrowserCookie>,
+        name: String? = null,
+        moodleEmail: String? = null,
+    ): MoodleConnection {
+        val body = JSONObject().apply {
+            put("cookies", cookiesToJson(cookies))
+            if (!name.isNullOrBlank()) put("name", name.trim())
+            if (!moodleEmail.isNullOrBlank()) put("moodle_email", moodleEmail.trim())
+        }
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId/session")
+            .header("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody(JSON))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not verify browser session with Moodle")
+            }
+            return ApiParsers.parseMoodle(JSONObject(text))
+        }
+    }
+
+    private fun cookiesToJson(cookies: List<BrowserCookie>): JSONArray = JSONArray().apply {
+        for (c in cookies) {
+            put(
+                JSONObject().apply {
+                    put("origin", c.origin)
+                    put("name", c.name)
+                    put("value", c.value)
+                }
+            )
         }
     }
 

@@ -12,11 +12,19 @@ data class AuthSession(
     val email: String,
 )
 
+data class BrowserCookie(
+    val origin: String,
+    val name: String,
+    val value: String,
+)
+
 data class MoodleConnection(
     val id: Long,
     val url: String,
     val name: String,
     val moodleEmail: String,
+    val authMode: String = "password", // "password" | "browser"
+    val hasSavedSession: Boolean = false,
     val sessionState: String, // "ready" | "stale" | "none"
     val warmedAt: String,
     val lastError: String,
@@ -27,6 +35,14 @@ data class MoodleConnection(
 
     val isReady: Boolean
         get() = sessionState == "ready"
+
+    val isBrowserAuth: Boolean
+        get() = authMode == "browser"
+
+    val needsBrowserSignIn: Boolean
+        get() = lastErrorCode == "browser_signin_required" ||
+            lastErrorCode == "captcha_required" ||
+            lastErrorCode == "mfa_required"
 
     val hasError: Boolean
         get() = lastError.isNotBlank() || lastErrorCode.isNotBlank()
@@ -88,6 +104,8 @@ object ApiParsers {
         url = obj.optString("url", ""),
         name = obj.optString("name", ""),
         moodleEmail = obj.optString("moodle_email", ""),
+        authMode = obj.optString("auth_mode", "password").ifBlank { "password" },
+        hasSavedSession = obj.optBoolean("has_saved_session", false),
         sessionState = obj.optString("session_state", "none"),
         warmedAt = obj.optString("warmed_at", ""),
         lastError = obj.optString("last_error", ""),

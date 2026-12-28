@@ -21,20 +21,38 @@
 
     <!-- First-time Moodle setup & Add/Edit Moodle -->
     <string name="connect_moodle_title">Connect your Moodle</string>
-    <string name="connect_moodle_subtitle">Enter your university Moodle details once. We will verify your login immediately so it is ready before class.</string>
+    <string name="connect_moodle_subtitle">Sign in once through your university\'s login page (supports SSO, SMS codes, and CAPTCHA) or use a classic password.</string>
     <string name="edit_moodle_title">Edit Moodle</string>
     <string name="add_moodle_title">Add Moodle</string>
-    <string name="moodle_url_hint">Moodle URL (e.g. https://moodle.university.edu)</string>
+    <string name="mode_browser_sso">Browser (SSO / 2FA)</string>
+    <string name="mode_password">Password</string>
+    <string name="moodle_url_hint">Moodle URL (e.g. https://moodle.huji.ac.il)</string>
     <string name="moodle_name_hint">Display name (optional)</string>
     <string name="moodle_email_hint">Moodle email or username</string>
     <string name="moodle_password_hint">Moodle password</string>
     <string name="moodle_password_optional_hint">New Moodle password (leave blank to keep)</string>
     <string name="encryption_note">Encrypted at rest with AES-256-GCM. Revoke your session or remove this Moodle anytime.</string>
+    <string name="browser_signin_note">Sign in on your university\'s page — supports SSO, SMS codes, CAPTCHA, and \"Remember this device\" without storing your password.</string>
+    <string name="action_continue_browser">Continue to Moodle sign-in</string>
+    <string name="action_browser_signin_instead">Sign in with browser instead</string>
+    <string name="action_refresh_browser_signin">Sign in with browser</string>
     <string name="action_connect_verify">Connect &amp; verify</string>
     <string name="action_save_verify">Save &amp; verify</string>
+    <string name="action_save_changes">Save changes</string>
     <string name="verifying_moodle">Verifying login with Moodle…</string>
+    <string name="verifying_browser_session">Verifying Moodle session…</string>
+    <string name="error_moodle_url_required">Enter your Moodle URL first.</string>
     <string name="error_moodle_fields_required">Enter your Moodle URL, email, and password.</string>
     <string name="error_invalid_url">Enter a valid URL starting with https:// or http://.</string>
+    <string name="browser_auth_subtitle">Browser sign-in · %1$s</string>
+
+    <!-- In-app browser login -->
+    <string name="browser_login_title">Sign in to Moodle</string>
+    <string name="browser_login_hint">Sign in as usual (including SMS code &amp; Remember this device). MoodleMark finishes automatically once your dashboard loads.</string>
+    <string name="browser_login_finishing">Signed in! Capturing session…</string>
+    <string name="browser_login_done">I\'m signed in</string>
+    <string name="browser_login_no_cookies">Finish signing in until your Moodle dashboard appears, then tap I\'m signed in.</string>
+    <string name="cd_close">Close</string>
 
     <!-- Home -->
     <string name="eyebrow_attendance">Attendance</string>
@@ -63,6 +81,7 @@
     <string name="marking_connecting">Connecting to server…</string>
     <string name="action_scan_again">Scan again</string>
     <string name="action_update_credentials">Update credentials</string>
+    <string name="action_sign_in_browser">Sign in with browser</string>
     <string name="action_add_moodle">Connect Moodle</string>
     <string name="action_dismiss">Dismiss</string>
     <string name="share_saved_sign_in">Sign in to mark the shared attendance link.</string>
