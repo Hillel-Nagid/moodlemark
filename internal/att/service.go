@@ -1,14 +1,13 @@
-// Package att orchestrates the attendance marking flow: resolve the Moodle,
-// obtain the warmest possible session, open the link, verify the attendance
-// was actually recorded, and fall back to submitting manual attendance
-// controls when opening alone was not enough. Every step is streamed to the
-// caller so the sender always knows exactly what happened.
+// Package att orchestrates Moodle connection verification, session warming,
+// attendance link marking, and persistent attendance history.
 package att
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"time"
 
 	"moodlemark/internal/config"
@@ -17,17 +16,6 @@ import (
 	"moodlemark/internal/store"
 )
 
-// Event is one streamed step update (SSE "step" events).
-type Event struct {
-	Event      string `json:"event"` // always "step"
-	Phase      string `json:"phase,omitempty"`
-	Status     string `json:"status,omitempty"` // ok|info|warn|error|warm|rewarmed|logged_in
-	Message    string `json:"message,omitempty"`
-	LatencyMS  int64  `json:"latency_ms,omitempty"`
-	HTTPStatus int    `json:"http_status,omitempty"`
-	TS         string `json:"ts"`
-}
-
 // Result statuses.
 const (
 	StatusConfirmed = "confirmed"
@@ -35,16 +23,73 @@ const (
 	StatusFailed    = "failed"
 )
 
-// Result is the final SSE "result" event payload.
-type Result struct {
-	Status  string `json:"status"` // confirmed|timeout|failed
-	Marked  bool   `json:"marked"`
-	Method  string `json:"method,omitempty"` // auto|manual
-	Detail  string `json:"detail,omitempty"`
-	TotalMS int64  `json:"total_ms"`
+// Typed result / error codes shared with API clients.
+const (
+	CodeConfirmed           = "confirmed"
+	CodeAlreadyMarked       = "already_marked"
+	CodeWindowExpired       = "window_expired"
+	CodeBadCredentials      = "bad_credentials"
+	CodeMFARequired         = "mfa_required"
+	CodePasswordRequired    = "password_required"
+	CodeMoodleNotConfigured = "moodle_not_configured"
+	CodeMoodleUnreachable   = "moodle_unreachable"
+	CodeUnconfirmedPage     = "unconfirmed_page"
+	CodeInvalidLink         = "invalid_link"
+)
+
+// Marking methods.
+const (
+	MethodAuto    = "auto"
+	MethodForm    = "form"
+	MethodAlready = "already"
+)
+
+// StepEvent is emitted over SSE ("event: step") during marking.
+type StepEvent struct {
+	Step   string `json:"step"`
+	Detail string `json:"detail"`
 }
 
-type Emitter func(Event)
+// Result is the final SSE "event: result" payload and persisted mark summary.
+type Result struct {
+	ID         int64  `json:"id"`
+	MoodleID   int64  `json:"moodle_id"`
+	MoodleName string `json:"moodle_name"`
+	Status     string `json:"status"` // confirmed|timeout|failed
+	Code       string `json:"code"`
+	Method     string `json:"method"` // auto|form|already|""
+	Detail     string `json:"detail"`
+	DurationMS int64  `json:"duration_ms"`
+	CreatedAt  string `json:"created_at"`
+}
+
+// MoodleView is the user-scoped Moodle JSON representation enriched with live
+// session readiness.
+type MoodleView struct {
+	ID            int64  `json:"id"`
+	URL           string `json:"url"`
+	Name          string `json:"name"`
+	MoodleEmail   string `json:"moodle_email"`
+	SessionState  string `json:"session_state"` // ready|stale|none
+	WarmedAt      string `json:"warmed_at"`
+	LastError     string `json:"last_error"`
+	LastErrorCode string `json:"last_error_code"`
+}
+
+// WarmOutcome describes the result of warming one Moodle connection.
+type WarmOutcome struct {
+	ID           int64  `json:"id"`
+	URL          string `json:"url"`
+	Name         string `json:"name"`
+	SessionState string `json:"session_state"`
+	WarmedAt     string `json:"warmed_at"`
+	Reused       bool   `json:"reused"`
+	DurationMS   int64  `json:"duration_ms"`
+	Error        string `json:"error"`
+	Code         string `json:"code"`
+}
+
+type Emitter func(StepEvent)
 
 type Service struct {
 	cfg      config.Config
@@ -58,291 +103,357 @@ func New(cfg config.Config, st *store.Store, key []byte, mgr *sessions.Manager, 
 	return &Service{cfg: cfg, store: st, key: key, sessions: mgr, client: client}
 }
 
-type WarmInfo struct {
-	MoodleURL      string `json:"moodle_url"`
-	State          string `json:"state"` // warm|rewarmed|logged_in
-	LoginLatencyMS int64  `json:"login_latency_ms,omitempty"`
-	SessionAgeSec  int64  `json:"session_age_seconds,omitempty"`
-	PreparedLogin  bool   `json:"prepared_login"`
+func (s *Service) ValidateTargetURL(rawURL string) error {
+	return s.client.ValidateURL(rawURL)
 }
 
-func (s *Service) Warm(ctx context.Context, u *store.User, moodleURL string) (*WarmInfo, error) {
-	m, err := s.store.MatchMoodle(moodleURL)
-	if err != nil {
-		return nil, fmt.Errorf("no registered moodle matches %q", moodleURL)
-	}
-	cred, pw, err := s.credential(m.ID, u.ID)
+// VerifyCredentials performs a live Moodle login using the supplied credentials
+// and returns the authenticated session so callers can cache it directly.
+func (s *Service) VerifyCredentials(ctx context.Context, baseURL, email, password string) (*moodle.Session, error) {
+	sess, err := s.client.NewSession(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	res, err := s.sessions.Get(ctx, sessions.Key{MoodleID: m.ID, UserID: u.ID}, m.URL, cred.MoodleEmail, pw)
-	if err != nil {
+	lctx, cancel := context.WithTimeout(ctx, s.cfg.LoginTimeout)
+	defer cancel()
+	if _, err := sess.Login(lctx, email, password); err != nil {
 		return nil, err
 	}
-	// Prime the host: keepalive ping + anonymous session with a login token.
-	go s.sessions.Prepare(context.Background(), m.URL)
-	return &WarmInfo{
-		MoodleURL:      m.URL,
-		State:          res.State,
-		LoginLatencyMS: res.LoginLatency.Milliseconds(),
-		SessionAgeSec:  int64(res.SessionAge.Seconds()),
-		PreparedLogin:  s.sessions.HasPrepared(m.URL),
-	}, nil
+	return sess, nil
 }
 
-// WarmOutcome is one Moodle's result of a warm request.
-type WarmOutcome struct {
-	MoodleURL      string `json:"moodle_url"`
-	State          string `json:"state,omitempty"`
-	LoginLatencyMS int64  `json:"login_latency_ms,omitempty"`
-	SessionAgeSec  int64  `json:"session_age_seconds,omitempty"`
-	PreparedLogin  bool   `json:"prepared_login"`
-	Error          string `json:"error,omitempty"`
+func (s *Service) PutVerifiedSession(userID, moodleID int64, sess *moodle.Session) {
+	s.sessions.Put(sessions.Key{MoodleID: moodleID, UserID: userID}, sess)
 }
 
-// ErrChoiceRequired is returned when the user has credentials on several
-// Moodles and the request did not say which one to warm.
-var ErrChoiceRequired = errors.New("multiple moodles are registered for this user; moodle_url is required")
-
-// WarmDefault implements "warm my Moodle" without naming it: it warms the
-// user's only credential-bearing Moodle, and asks the client to choose when
-// several are registered. Returns the warmed outcome(s) and the choice list.
-func (s *Service) WarmDefault(ctx context.Context, u *store.User) ([]WarmOutcome, []string, error) {
-	urls, err := s.credentialMoodleURLs(u)
-	if err != nil {
-		return nil, nil, err
-	}
-	switch len(urls) {
-	case 0:
-		return nil, nil, errors.New("no moodle credentials are registered for this user")
-	case 1:
-	default:
-		return nil, urls, ErrChoiceRequired
-	}
-	out := make([]WarmOutcome, 0, len(urls))
-	for _, url := range urls {
-		o := WarmOutcome{MoodleURL: url}
-		info, err := s.Warm(ctx, u, url)
-		if err != nil {
-			o.Error = err.Error()
-		} else {
-			o.State = info.State
-			o.LoginLatencyMS = info.LoginLatencyMS
-			o.SessionAgeSec = info.SessionAgeSec
-			o.PreparedLogin = info.PreparedLogin
-		}
-		out = append(out, o)
-	}
-	return out, urls, nil
+func (s *Service) InvalidateSession(userID, moodleID int64) {
+	s.sessions.Invalidate(sessions.Key{MoodleID: moodleID, UserID: userID})
 }
 
-func (s *Service) credentialMoodleURLs(u *store.User) ([]string, error) {
-	ms, err := s.store.ListMoodles()
-	if err != nil {
-		return nil, err
-	}
-	var urls []string
-	for _, m := range ms {
-		if _, err := s.store.CredentialFor(m.ID, u.ID); err == nil {
-			urls = append(urls, m.URL)
-		}
-	}
-	return urls, nil
+func (s *Service) InvalidateUser(userID int64) {
+	s.sessions.InvalidateUser(userID)
 }
 
-// Mark opens the attendance link with the warmest available session and
-// verifies the attendance was actually recorded.
-func (s *Service) Mark(ctx context.Context, u *store.User, link string, emit Emitter) Result {
+func (s *Service) MoodleView(m *store.UserMoodle) MoodleView {
+	st := s.sessions.Status(sessions.Key{MoodleID: m.ID, UserID: m.UserID})
+	warmedAt := ""
+	if !st.WarmedAt.IsZero() {
+		warmedAt = st.WarmedAt.UTC().Format(time.RFC3339)
+	}
+	return MoodleView{
+		ID:            m.ID,
+		URL:           m.URL,
+		Name:          m.Name,
+		MoodleEmail:   m.MoodleEmail,
+		SessionState:  st.State,
+		WarmedAt:      warmedAt,
+		LastError:     st.LastError,
+		LastErrorCode: st.LastErrorCode,
+	}
+}
+
+// WarmOne warms a single user-scoped Moodle connection.
+func (s *Service) WarmOne(ctx context.Context, m *store.UserMoodle) WarmOutcome {
 	start := time.Now()
-	done := func(status, method, detail string) Result {
-		return Result{
-			Status:  status,
-			Marked:  status == StatusConfirmed,
-			Method:  method,
-			Detail:  detail,
-			TotalMS: time.Since(start).Milliseconds(),
+	out := WarmOutcome{
+		ID:           m.ID,
+		URL:          m.URL,
+		Name:         m.Name,
+		SessionState: sessions.ReadinessNone,
+	}
+	pw, err := s.decryptPassword(m)
+	if err != nil {
+		out.Error = "Stored Moodle password could not be decrypted; please re-enter your credentials."
+		out.Code = CodeBadCredentials
+		out.DurationMS = time.Since(start).Milliseconds()
+		s.sessions.SetError(sessions.Key{MoodleID: m.ID, UserID: m.UserID}, out.Code, out.Error)
+		return out
+	}
+	key := sessions.Key{MoodleID: m.ID, UserID: m.UserID}
+	res, err := s.sessions.Get(ctx, key, m.URL, m.MoodleEmail, pw)
+	out.DurationMS = time.Since(start).Milliseconds()
+	if err != nil {
+		code, msg := ClassifyLoginError(err)
+		out.Error = msg
+		out.Code = code
+		s.sessions.SetError(key, code, msg)
+		return out
+	}
+	out.SessionState = sessions.ReadinessReady
+	out.WarmedAt = res.WarmedAt.UTC().Format(time.RFC3339)
+	out.Reused = res.State == sessions.StateWarm || res.State == sessions.StateRewarmed
+	return out
+}
+
+// WarmAll warms every Moodle connection belonging to u.
+func (s *Service) WarmAll(ctx context.Context, u *store.User) ([]WarmOutcome, error) {
+	ms, err := s.store.ListUserMoodles(u.ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(ms) == 0 {
+		return nil, store.ErrNotFound
+	}
+	out := make([]WarmOutcome, 0, len(ms))
+	for i := range ms {
+		out = append(out, s.WarmOne(ctx, &ms[i]))
+	}
+	return out, nil
+}
+
+// Mark opens link with the warmest available session, submits a manual
+// attendance form if needed, verifies ground-truth confirmation, and ALWAYS
+// persists the outcome to attendance_marks.
+func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID int64, emit Emitter) Result {
+	start := time.Now()
+	if emit == nil {
+		emit = func(StepEvent) {}
+	}
+
+	var matched *store.UserMoodle
+	persist := func(status, code, method, detail string) Result {
+		var mid int64
+		var mname string
+		if matched != nil {
+			mid = matched.ID
+			mname = matched.Name
 		}
+		dur := time.Since(start).Milliseconds()
+		rec := &store.AttendanceMark{
+			UserID:     u.ID,
+			MoodleID:   mid,
+			MoodleName: mname,
+			Link:       link,
+			Status:     status,
+			Code:       code,
+			Method:     method,
+			Detail:     detail,
+			DurationMS: dur,
+		}
+		saved, err := s.store.InsertAttendanceMark(rec)
+		res := Result{
+			MoodleID:   mid,
+			MoodleName: mname,
+			Status:     status,
+			Code:       code,
+			Method:     method,
+			Detail:     detail,
+			DurationMS: dur,
+			CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+		}
+		if err == nil && saved != nil {
+			res.ID = saved.ID
+			res.CreatedAt = saved.CreatedAt
+		}
+		return res
 	}
 
-	m, err := s.store.MatchMoodle(link)
-	if err != nil {
-		emit(step("resolve_moodle", "error", "no registered moodle matches the link"))
-		return done(StatusFailed, "", "no registered Moodle matches the link")
-	}
-	emit(step("resolve_moodle", "ok", fmt.Sprintf("link matched moodle %q (%s)", m.Name, m.URL)))
-
-	cred, pw, err := s.credential(m.ID, u.ID)
-	if err != nil {
-		emit(step("credentials", "error", "no moodle credential stored for this user"))
-		return done(StatusFailed, "", err.Error())
+	if err := s.client.ValidateURL(link); err != nil {
+		code, msg := ClassifyLoginError(err)
+		if code != CodeInvalidLink {
+			code = CodeInvalidLink
+			msg = "The scanned link is not a valid Moodle URL."
+		}
+		emit(StepEvent{Step: "validate", Detail: msg})
+		return persist(StatusFailed, code, "", msg)
 	}
 
-	key := sessions.Key{MoodleID: m.ID, UserID: u.ID}
-	res, err := s.sessions.Get(ctx, key, m.URL, cred.MoodleEmail, pw)
-	if err != nil {
-		msg := sessionErrMessage(err)
-		emit(step("session", "error", msg))
-		return done(StatusFailed, "", msg)
+	var err error
+	if moodleID > 0 {
+		matched, err = s.store.UserMoodleByID(u.ID, moodleID)
+	} else {
+		matched, err = s.store.MatchUserMoodle(u.ID, link)
 	}
-	sessEvt := step("session", res.State, sessionStateMessage(res.State)).withLatency(res.LoginLatency)
-	emit(sessEvt)
+	if err != nil {
+		msg := "This link does not match any of your connected Moodle accounts."
+		emit(StepEvent{Step: "resolve", Detail: msg})
+		return persist(StatusFailed, CodeMoodleNotConfigured, "", msg)
+	}
+	emit(StepEvent{Step: "resolve", Detail: fmt.Sprintf("Matched %s.", matched.Name)})
+
+	pw, err := s.decryptPassword(matched)
+	if err != nil {
+		msg := "Stored Moodle credentials could not be decrypted; please update your login."
+		emit(StepEvent{Step: "session", Detail: msg})
+		return persist(StatusFailed, CodeBadCredentials, "", msg)
+	}
+
+	key := sessions.Key{MoodleID: matched.ID, UserID: u.ID}
+	emit(StepEvent{Step: "session", Detail: "Checking Moodle session…"})
+	res, err := s.sessions.Get(ctx, key, matched.URL, matched.MoodleEmail, pw)
+	if err != nil {
+		code, msg := ClassifyLoginError(err)
+		s.sessions.SetError(key, code, msg)
+		emit(StepEvent{Step: "session", Detail: msg})
+		return persist(StatusFailed, code, "", msg)
+	}
+	switch res.State {
+	case sessions.StateWarm:
+		emit(StepEvent{Step: "session", Detail: "Using ready Moodle session."})
+	case sessions.StateRewarmed:
+		emit(StepEvent{Step: "session", Detail: "Session verified."})
+	default:
+		emit(StepEvent{Step: "session", Detail: "Signed into Moodle."})
+	}
 
 	sess := res.Session
-	const maxOpenAttempts = 3
-	for attempt := 1; attempt <= maxOpenAttempts; attempt++ {
+	reloggedIn := false
+
+	for {
+		emit(StepEvent{Step: "open", Detail: "Opening attendance link…"})
 		octx, cancel := context.WithTimeout(ctx, s.cfg.OpenTimeout)
 		resp, err := openWithRetry(octx, sess, link)
 		cancel()
 		if err != nil {
-			emit(step("open", "error", fmt.Sprintf("opening the link failed: %v", err)))
-			return done(StatusFailed, "", "could not open the link: "+err.Error())
+			code, msg := classifyNetworkError(err, "Could not open the attendance link.")
+			emit(StepEvent{Step: "open", Detail: msg})
+			return persist(StatusFailed, code, "", msg)
 		}
-		emit(step("open", "ok", fmt.Sprintf("link opened (HTTP %d)", resp.StatusCode)).
-			withHTTP(resp.StatusCode).withLatency(resp.Latency))
 
 		a := moodle.Analyze(resp.FinalURL, resp.Body)
 		switch {
+		case a.AlreadyMarked:
+			emit(StepEvent{Step: "verify", Detail: a.Summary})
+			return persist(StatusConfirmed, CodeAlreadyMarked, MethodAlready, "Your attendance was already recorded.")
+
 		case a.Success:
-			emit(step("verify", "ok", a.Summary))
-			return done(StatusConfirmed, "auto", "attendance confirmed after opening the link")
+			emit(StepEvent{Step: "verify", Detail: a.Summary})
+			return persist(StatusConfirmed, CodeConfirmed, MethodAuto, "Attendance confirmed on Moodle.")
 
 		case a.Timeout:
-			// The window itself says it timed out: inform the sender and stop.
-			emit(step("verify", "error", "the attendance window says it has timed out; stopping"))
-			return done(StatusTimeout, "", "the attendance window timed out")
+			emit(StepEvent{Step: "verify", Detail: a.Summary})
+			return persist(StatusTimeout, CodeWindowExpired, "", "The attendance window has expired.")
+
+		case a.PasswordRequired:
+			emit(StepEvent{Step: "verify", Detail: a.Summary})
+			return persist(StatusFailed, CodePasswordRequired, "", "This attendance session requires a student password set by the instructor.")
 
 		case a.NeedsLogin:
-			emit(step("verify", "warn", "moodle session was lost while opening the link; re-authenticating"))
+			if reloggedIn {
+				msg := "Moodle kept redirecting to the login page; please check your credentials."
+				emit(StepEvent{Step: "verify", Detail: msg})
+				return persist(StatusFailed, CodeBadCredentials, "", msg)
+			}
+			reloggedIn = true
+			emit(StepEvent{Step: "reauth", Detail: "Moodle session expired; signing in again…"})
 			s.sessions.Invalidate(key)
-			rl, err := s.sessions.Get(ctx, key, m.URL, cred.MoodleEmail, pw)
+			rl, err := s.sessions.Get(ctx, key, matched.URL, matched.MoodleEmail, pw)
 			if err != nil {
-				msg := sessionErrMessage(err)
-				emit(step("session", "error", msg))
-				return done(StatusFailed, "", msg)
+				code, msg := ClassifyLoginError(err)
+				s.sessions.SetError(key, code, msg)
+				emit(StepEvent{Step: "reauth", Detail: msg})
+				return persist(StatusFailed, code, "", msg)
 			}
 			sess = rl.Session
 			continue
 
 		case a.Form != nil:
-			emit(step("verify", "warn",
-				"opening the link did NOT mark attendance; manual attendance controls found on the page"))
+			emit(StepEvent{Step: "form", Detail: "Submitting manual attendance form…"})
 			sctx, cancel := context.WithTimeout(ctx, s.cfg.SubmitTimeout)
-			outcome, method, detail := s.submitForm(sctx, sess, resp, a.Form, emit)
+			sub, err := submitWithRetry(sctx, sess, resp.FinalURL, a.Form)
 			cancel()
-			switch outcome {
-			case StatusConfirmed, StatusTimeout:
-				return done(outcome, method, detail)
-			case "":
-				// submit error already reported; give one more open a chance
-				continue
+			if err != nil {
+				code, msg := classifyNetworkError(err, "Could not submit the attendance form.")
+				emit(StepEvent{Step: "form", Detail: msg})
+				return persist(StatusFailed, code, "", msg)
 			}
-			continue
+			sa := moodle.Analyze(sub.FinalURL, sub.Body)
+			switch {
+			case sa.AlreadyMarked:
+				emit(StepEvent{Step: "verify", Detail: sa.Summary})
+				return persist(StatusConfirmed, CodeAlreadyMarked, MethodAlready, "Your attendance was already recorded.")
+			case sa.Success:
+				emit(StepEvent{Step: "verify", Detail: sa.Summary})
+				return persist(StatusConfirmed, CodeConfirmed, MethodForm, "Attendance confirmed after submitting the attendance form.")
+			case sa.Timeout:
+				emit(StepEvent{Step: "verify", Detail: sa.Summary})
+				return persist(StatusTimeout, CodeWindowExpired, "", "The attendance window has expired.")
+			case sa.PasswordRequired:
+				emit(StepEvent{Step: "verify", Detail: sa.Summary})
+				return persist(StatusFailed, CodePasswordRequired, "", "This attendance session requires a student password set by the instructor.")
+			case sa.NeedsLogin && !reloggedIn:
+				reloggedIn = true
+				emit(StepEvent{Step: "reauth", Detail: "Moodle session expired during submit; signing in again…"})
+				s.sessions.Invalidate(key)
+				rl, err := s.sessions.Get(ctx, key, matched.URL, matched.MoodleEmail, pw)
+				if err != nil {
+					code, msg := ClassifyLoginError(err)
+					s.sessions.SetError(key, code, msg)
+					emit(StepEvent{Step: "reauth", Detail: msg})
+					return persist(StatusFailed, code, "", msg)
+				}
+				sess = rl.Session
+				continue
+			default:
+				msg := unconfirmedDetail(sub.Body)
+				emit(StepEvent{Step: "verify", Detail: msg})
+				return persist(StatusFailed, CodeUnconfirmedPage, "", msg)
+			}
 
 		default:
-			if attempt < maxOpenAttempts {
-				emit(step("verify", "info", "page did not clearly confirm attendance; re-opening to double-check"))
-				continue
-			}
+			msg := unconfirmedDetail(resp.Body)
+			emit(StepEvent{Step: "verify", Detail: msg})
+			return persist(StatusFailed, CodeUnconfirmedPage, "", msg)
 		}
 	}
-	emit(step("verify", "error", "could not confirm attendance after exhausting all attempts"))
-	return done(StatusFailed, "", "could not confirm attendance was marked")
 }
 
-// submitForm posts the manual attendance form, classifying the outcome.
-// Returns ("", "", "") when the caller should re-open the link and retry.
-func (s *Service) submitForm(ctx context.Context, sess *moodle.Session, page *moodle.Response, f *moodle.Form, emit Emitter) (outcome, method, detail string) {
-	sub, err := sess.Submit(ctx, page.FinalURL, f)
+func (s *Service) decryptPassword(m *store.UserMoodle) (string, error) {
+	pw, err := store.Decrypt(s.key, m.PasswordEnc)
 	if err != nil {
-		emit(step("manual_submit", "warn", fmt.Sprintf("manual submit failed (%v); retrying once", err)))
-		sub, err = sess.Submit(ctx, page.FinalURL, f)
-		if err != nil {
-			emit(step("manual_submit", "error", fmt.Sprintf("manual submit failed again: %v", err)))
-			return
-		}
+		return "", err
 	}
-	emit(step("manual_submit", "ok", fmt.Sprintf("manual attendance form submitted (HTTP %d)", sub.StatusCode)).
-		withHTTP(sub.StatusCode).withLatency(sub.Latency))
-
-	a := moodle.Analyze(sub.FinalURL, sub.Body)
-	switch {
-	case a.Success:
-		emit(step("verify", "ok", a.Summary))
-		return StatusConfirmed, "manual", "attendance confirmed by submitting the manual attendance form"
-	case a.Timeout:
-		emit(step("verify", "error", "the attendance window says it has timed out; stopping"))
-		return StatusTimeout, "", "the attendance window timed out"
-	case a.NeedsLogin:
-		emit(step("verify", "warn", "session lost during manual submit"))
-		return
-	default:
-		emit(step("verify", "info", "manual submit response unclear; re-opening the link"))
-		return
-	}
+	return string(pw), nil
 }
 
-func (s *Service) credential(moodleID, userID int64) (*store.Credential, string, error) {
-	cred, err := s.store.CredentialFor(moodleID, userID)
-	if err != nil {
-		return nil, "", errors.New("no moodle credential stored for this user on that moodle")
+func unconfirmedDetail(body string) string {
+	excerpt := strings.TrimSpace(moodle.VisibleText(body, 180))
+	if excerpt == "" {
+		return "Moodle did not confirm attendance on the returned page."
 	}
-	pw, err := store.Decrypt(s.key, cred.PasswordEnc)
-	if err != nil {
-		return nil, "", errors.New("stored credential decryption failed")
-	}
-	return cred, string(pw), nil
+	return "Could not confirm attendance. Moodle returned: " + excerpt
 }
 
-// openWithRetry retries a single time on transient network errors; a reset
-// connection only costs a fresh handshake, not the attendance window.
 func openWithRetry(ctx context.Context, sess *moodle.Session, link string) (*moodle.Response, error) {
 	resp, err := sess.Get(ctx, link)
-	if err != nil {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, moodle.ErrPrivateAddress) {
 		resp, err = sess.Get(ctx, link)
 	}
 	return resp, err
 }
 
-func sessionErrMessage(err error) string {
+func submitWithRetry(ctx context.Context, sess *moodle.Session, pageURL string, f *moodle.Form) (*moodle.Response, error) {
+	resp, err := sess.Submit(ctx, pageURL, f)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, moodle.ErrPrivateAddress) {
+		resp, err = sess.Submit(ctx, pageURL, f)
+	}
+	return resp, err
+}
+
+// ClassifyLoginError maps Moodle client errors to typed v2 error codes and
+// student-friendly messages.
+func ClassifyLoginError(err error) (code string, msg string) {
 	switch {
 	case errors.Is(err, moodle.ErrBadCredentials):
-		return "moodle rejected the stored credentials"
+		return CodeBadCredentials, "Moodle rejected your username or password."
 	case errors.Is(err, moodle.ErrNeedsOTP):
-		return "moodle login requires an OTP/MFA code; cannot log in with email+password only"
+		return CodeMFARequired, "This Moodle requires a one-time MFA/OTP code and cannot sign in with password alone."
+	case errors.Is(err, moodle.ErrPrivateAddress):
+		return CodeInvalidLink, "That Moodle URL points to a restricted local or private network address."
 	case errors.Is(err, moodle.ErrLoginFailed):
-		return "moodle login failed"
+		return CodeBadCredentials, "Moodle login did not succeed; please check your URL and credentials."
 	default:
-		return err.Error()
+		return classifyNetworkError(err, "Could not reach the Moodle server.")
 	}
 }
 
-func sessionStateMessage(state string) string {
-	switch state {
-	case sessions.StateWarm:
-		return "warm session reused (no login round trips)"
-	case sessions.StateRewarmed:
-		return "existing session re-verified"
-	case sessions.StateLoggedIn:
-		return "fresh login performed"
-	default:
-		return state
+func classifyNetworkError(err error, fallback string) (string, string) {
+	if errors.Is(err, moodle.ErrPrivateAddress) {
+		return CodeInvalidLink, "That link points to a restricted local or private network address."
 	}
-}
-
-func step(phase, status, msg string) Event {
-	return Event{Event: "step", Phase: phase, Status: status, Message: msg, TS: nowRFC()}
-}
-
-func (e Event) withLatency(d time.Duration) Event {
-	e.LatencyMS = d.Milliseconds()
-	return e
-}
-
-func (e Event) withHTTP(code int) Event {
-	e.HTTPStatus = code
-	return e
-}
-
-func nowRFC() string {
-	return time.Now().UTC().Format(time.RFC3339Nano)
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return CodeMoodleUnreachable, "The Moodle server timed out before responding."
+	}
+	return CodeMoodleUnreachable, fallback
 }

@@ -1,5 +1,5 @@
-// Package store persists users, API tokens, Moodle instances and the
-// many-to-many Moodle credentials in SQLite.
+// Package store persists users, API tokens, user-scoped Moodle connections,
+// and attendance mark history in SQLite.
 package store
 
 import (
@@ -28,19 +28,31 @@ type User struct {
 	PasswordHash string
 }
 
-type Moodle struct {
-	ID   int64  `json:"id"`
-	URL  string `json:"url"`
-	Name string `json:"name"`
-}
-
-type Credential struct {
+// UserMoodle is one user's private Moodle connection and encrypted credentials.
+type UserMoodle struct {
 	ID          int64
-	MoodleID    int64
 	UserID      int64
+	URL         string
+	Name        string
 	MoodleEmail string
 	PasswordEnc []byte
 	CreatedAt   int64
+	UpdatedAt   int64
+}
+
+// AttendanceMark is a persisted record of an attendance marking attempt.
+type AttendanceMark struct {
+	ID         int64  `json:"id"`
+	UserID     int64  `json:"-"`
+	MoodleID   int64  `json:"moodle_id"`
+	MoodleName string `json:"moodle_name"`
+	Link       string `json:"link"`
+	Status     string `json:"status"` // confirmed|timeout|failed
+	Code       string `json:"code"`
+	Method     string `json:"method"` // auto|form|already|""
+	Detail     string `json:"detail"`
+	DurationMS int64  `json:"duration_ms"`
+	CreatedAt  string `json:"created_at"` // RFC3339 UTC
 }
 
 func Open(path string) (*Store, error) {
@@ -57,10 +69,12 @@ func Open(path string) (*Store, error) {
 	// fast and the workload is tiny.
 	db.SetMaxOpenConns(1)
 	if err := db.Ping(); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("sqlite ping: %w", err)
 	}
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("sqlite migrate: %w", err)
 	}
 	return s, nil
@@ -83,22 +97,34 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
 	created_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS moodles (
-	id         INTEGER PRIMARY KEY,
-	url        TEXT NOT NULL UNIQUE,
-	name       TEXT NOT NULL,
-	created_at INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS user_moodles (
+	id           INTEGER PRIMARY KEY,
+	user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	url          TEXT NOT NULL,
+	name         TEXT NOT NULL,
+	moodle_email TEXT NOT NULL,
+	password_enc BLOB NOT NULL,
+	created_at   INTEGER NOT NULL,
+	updated_at   INTEGER NOT NULL,
+	UNIQUE(user_id, url)
 );
-CREATE TABLE IF NOT EXISTS moodle_credentials (
-	id                   INTEGER PRIMARY KEY,
-	moodle_id            INTEGER NOT NULL REFERENCES moodles(id) ON DELETE CASCADE,
-	user_id              INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-	moodle_email         TEXT NOT NULL,
-	moodle_password_enc  BLOB NOT NULL,
-	created_at           INTEGER NOT NULL,
-	UNIQUE(moodle_id, user_id)
+CREATE TABLE IF NOT EXISTS attendance_marks (
+	id          INTEGER PRIMARY KEY,
+	user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	moodle_id   INTEGER NOT NULL DEFAULT 0,
+	moodle_name TEXT NOT NULL DEFAULT '',
+	link        TEXT NOT NULL,
+	status      TEXT NOT NULL,
+	code        TEXT NOT NULL,
+	method      TEXT NOT NULL DEFAULT '',
+	detail      TEXT NOT NULL DEFAULT '',
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	created_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_user ON auth_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_tokens_expires ON auth_tokens(expires_at);
+CREATE INDEX IF NOT EXISTS idx_user_moodles_user ON user_moodles(user_id);
+CREATE INDEX IF NOT EXISTS idx_att_marks_user_created ON attendance_marks(user_id, created_at DESC, id DESC);
 `
 	_, err := s.db.Exec(schema)
 	return err
@@ -156,11 +182,24 @@ func (s *Store) DeleteToken(tokenHash string) error {
 	return err
 }
 
-// --- moodles ---
+// PruneExpiredTokens removes expired rows from auth_tokens.
+func (s *Store) PruneExpiredTokens() (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM auth_tokens WHERE expires_at <= ?`, time.Now().Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// --- user-scoped moodles ---
 
 // NormalizeURL canonicalizes a Moodle base URL so link matching is reliable.
 func NormalizeURL(raw string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" && !strings.Contains(trimmed, "://") {
+		trimmed = "https://" + trimmed
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", fmt.Errorf("invalid moodle url %q", raw)
 	}
@@ -172,51 +211,129 @@ func NormalizeURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
-func (s *Store) UpsertMoodle(rawURL, name string) (*Moodle, error) {
+// DefaultMoodleName derives a clean display label from a normalized Moodle URL.
+func DefaultMoodleName(normURL string) string {
+	u, err := url.Parse(normURL)
+	if err != nil || u.Hostname() == "" {
+		return normURL
+	}
+	return u.Hostname()
+}
+
+// UpsertUserMoodle creates or updates one user's Moodle connection by (user_id, normalized_url).
+// Returns the stored record and whether a new row was created.
+func (s *Store) UpsertUserMoodle(userID int64, rawURL, name, moodleEmail string, pwEnc []byte) (*UserMoodle, bool, error) {
 	norm, err := NormalizeURL(rawURL)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	_, err = s.db.Exec(
-		`INSERT INTO moodles(url, name, created_at) VALUES(?,?,?)
-		 ON CONFLICT(url) DO UPDATE SET name=excluded.name`,
-		norm, name, time.Now().Unix())
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = DefaultMoodleName(norm)
+	}
+	now := time.Now().Unix()
+
+	existing, err := s.UserMoodleByURL(userID, norm)
+	created := errors.Is(err, ErrNotFound)
+	if err != nil && !created {
+		return nil, false, err
+	}
+
+	if created {
+		res, err := s.db.Exec(`
+			INSERT INTO user_moodles(user_id, url, name, moodle_email, password_enc, created_at, updated_at)
+			VALUES(?,?,?,?,?,?,?)`,
+			userID, norm, name, moodleEmail, pwEnc, now, now)
+		if err != nil {
+			return nil, false, err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return nil, false, err
+		}
+		m, err := s.UserMoodleByID(userID, id)
+		return m, true, err
+	}
+
+	_, err = s.db.Exec(`
+		UPDATE user_moodles
+		SET name = ?, moodle_email = ?, password_enc = ?, updated_at = ?
+		WHERE id = ? AND user_id = ?`,
+		name, moodleEmail, pwEnc, now, existing.ID, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	m, err := s.UserMoodleByID(userID, existing.ID)
+	return m, false, err
+}
+
+func (s *Store) UpdateUserMoodle(userID, id int64, name, moodleEmail string, pwEnc []byte) (*UserMoodle, error) {
+	now := time.Now().Unix()
+	res, err := s.db.Exec(`
+		UPDATE user_moodles
+		SET name = ?, moodle_email = ?, password_enc = ?, updated_at = ?
+		WHERE id = ? AND user_id = ?`,
+		name, moodleEmail, pwEnc, now, id, userID)
 	if err != nil {
 		return nil, err
 	}
-	return s.MoodleByURL(norm)
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.UserMoodleByID(userID, id)
 }
 
-func (s *Store) MoodleByURL(norm string) (*Moodle, error) {
-	m := &Moodle{}
-	err := s.db.QueryRow(`SELECT id, url, name FROM moodles WHERE url = ?`, norm).
-		Scan(&m.ID, &m.URL, &m.Name)
+func (s *Store) DeleteUserMoodle(userID, id int64) error {
+	res, err := s.db.Exec(`DELETE FROM user_moodles WHERE id = ? AND user_id = ?`, id, userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UserMoodleByID(userID, id int64) (*UserMoodle, error) {
+	m := &UserMoodle{}
+	err := s.db.QueryRow(`
+		SELECT id, user_id, url, name, moodle_email, password_enc, created_at, updated_at
+		FROM user_moodles WHERE id = ? AND user_id = ?`,
+		id, userID).
+		Scan(&m.ID, &m.UserID, &m.URL, &m.Name, &m.MoodleEmail, &m.PasswordEnc, &m.CreatedAt, &m.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return m, err
 }
 
-func (s *Store) MoodleByID(id int64) (*Moodle, error) {
-	m := &Moodle{}
-	err := s.db.QueryRow(`SELECT id, url, name FROM moodles WHERE id = ?`, id).
-		Scan(&m.ID, &m.URL, &m.Name)
+func (s *Store) UserMoodleByURL(userID int64, normURL string) (*UserMoodle, error) {
+	m := &UserMoodle{}
+	err := s.db.QueryRow(`
+		SELECT id, user_id, url, name, moodle_email, password_enc, created_at, updated_at
+		FROM user_moodles WHERE user_id = ? AND url = ?`,
+		userID, normURL).
+		Scan(&m.ID, &m.UserID, &m.URL, &m.Name, &m.MoodleEmail, &m.PasswordEnc, &m.CreatedAt, &m.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return m, err
 }
 
-func (s *Store) ListMoodles() ([]Moodle, error) {
-	rows, err := s.db.Query(`SELECT id, url, name FROM moodles ORDER BY id`)
+func (s *Store) ListUserMoodles(userID int64) ([]UserMoodle, error) {
+	rows, err := s.db.Query(`
+		SELECT id, user_id, url, name, moodle_email, password_enc, created_at, updated_at
+		FROM user_moodles WHERE user_id = ? ORDER BY id`, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Moodle
+	out := make([]UserMoodle, 0)
 	for rows.Next() {
-		var m Moodle
-		if err := rows.Scan(&m.ID, &m.URL, &m.Name); err != nil {
+		var m UserMoodle
+		if err := rows.Scan(&m.ID, &m.UserID, &m.URL, &m.Name, &m.MoodleEmail, &m.PasswordEnc, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -224,19 +341,19 @@ func (s *Store) ListMoodles() ([]Moodle, error) {
 	return out, rows.Err()
 }
 
-// MatchMoodle returns the stored Moodle instance whose base URL is a prefix
-// of link. Longer (more specific) base URLs win.
-func (s *Store) MatchMoodle(link string) (*Moodle, error) {
+// MatchUserMoodle returns the user's Moodle whose base URL is the longest
+// path-boundary prefix of link.
+func (s *Store) MatchUserMoodle(userID int64, link string) (*UserMoodle, error) {
 	lower := strings.ToLower(strings.TrimSpace(link))
-	ms, err := s.ListMoodles()
+	ms, err := s.ListUserMoodles(userID)
 	if err != nil {
 		return nil, err
 	}
-	var best *Moodle
+	var best *UserMoodle
 	bestLen := -1
 	for i := range ms {
 		base := strings.ToLower(ms[i].URL)
-		if lower == base || strings.HasPrefix(lower, base+"/") {
+		if lower == base || strings.HasPrefix(lower, base+"/") || strings.HasPrefix(lower, base+"?") {
 			if len(base) > bestLen {
 				best = &ms[i]
 				bestLen = len(base)
@@ -249,28 +366,53 @@ func (s *Store) MatchMoodle(link string) (*Moodle, error) {
 	return best, nil
 }
 
-// --- credentials (many-to-many between users and moodles) ---
+// --- attendance mark history ---
 
-func (s *Store) UpsertCredential(moodleID, userID int64, moodleEmail string, pwEnc []byte) error {
-	_, err := s.db.Exec(`
-		INSERT INTO moodle_credentials(moodle_id, user_id, moodle_email, moodle_password_enc, created_at)
-		VALUES(?,?,?,?,?)
-		ON CONFLICT(moodle_id, user_id) DO UPDATE
-			SET moodle_email = excluded.moodle_email,
-			    moodle_password_enc = excluded.moodle_password_enc`,
-		moodleID, userID, moodleEmail, pwEnc, time.Now().Unix())
-	return err
+func (s *Store) InsertAttendanceMark(m *AttendanceMark) (*AttendanceMark, error) {
+	now := time.Now().UTC()
+	res, err := s.db.Exec(`
+		INSERT INTO attendance_marks(user_id, moodle_id, moodle_name, link, status, code, method, detail, duration_ms, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		m.UserID, m.MoodleID, m.MoodleName, m.Link, m.Status, m.Code, m.Method, m.Detail, m.DurationMS, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	cp := *m
+	cp.ID = id
+	cp.CreatedAt = now.Format(time.RFC3339)
+	return &cp, nil
 }
 
-func (s *Store) CredentialFor(moodleID, userID int64) (*Credential, error) {
-	c := &Credential{}
-	err := s.db.QueryRow(`
-		SELECT id, moodle_id, user_id, moodle_email, moodle_password_enc, created_at
-		FROM moodle_credentials WHERE moodle_id = ? AND user_id = ?`,
-		moodleID, userID).
-		Scan(&c.ID, &c.MoodleID, &c.UserID, &c.MoodleEmail, &c.PasswordEnc, &c.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+func (s *Store) ListAttendanceMarks(userID int64, limit int) ([]AttendanceMark, error) {
+	if limit <= 0 {
+		limit = 20
 	}
-	return c, err
+	if limit > 100 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`
+		SELECT id, user_id, moodle_id, moodle_name, link, status, code, method, detail, duration_ms, created_at
+		FROM attendance_marks
+		WHERE user_id = ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT ?`, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AttendanceMark, 0)
+	for rows.Next() {
+		var m AttendanceMark
+		var ts int64
+		if err := rows.Scan(&m.ID, &m.UserID, &m.MoodleID, &m.MoodleName, &m.Link, &m.Status, &m.Code, &m.Method, &m.Detail, &m.DurationMS, &ts); err != nil {
+			return nil, err
+		}
+		m.CreatedAt = time.Unix(ts, 0).UTC().Format(time.RFC3339)
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }

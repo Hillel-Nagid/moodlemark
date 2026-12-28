@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Flat neutral dark canvas & crisp bordered surfaces (Dark) -->
+    <color name="bg_canvas">#0F1115</color>
+    <color name="bg_surface">#171A21</color>
+    <color name="bg_surface_subtle">#1E222B</color>
+    <color name="border_hairline">#262B36</color>
+
+    <!-- High-legibility dark ink hierarchy -->
+    <color name="text_primary">#F1F5F9</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="text_muted">#748196</color>
+
+    <!-- Disciplined cobalt accent (Dark) -->
+    <color name="brand_primary">#6EA8FE</color>
+    <color name="brand_on_primary">#071A3A</color>
+    <color name="brand_container">#162642</color>
+    <color name="brand_on_container">#C6DCFF</color>
+
+    <!-- Semantic status tokens (high-contrast Dark) -->
+    <color name="status_ok_fg">#7EE29A</color>
+    <color name="status_ok_bg">#122B1B</color>
+    <color name="status_warn_fg">#FFB86C</color>
+    <color name="status_warn_bg">#2D1F10</color>
+    <color name="status_err_fg">#FF8A80</color>
+    <color name="status_err_bg">#311616</color>
+    <color name="status_neutral_fg">#9CA3AF</color>
+    <color name="status_neutral_bg">#202530</color>
+
+    <color name="ic_launcher_background">#0B57D0</color>
+</resources>

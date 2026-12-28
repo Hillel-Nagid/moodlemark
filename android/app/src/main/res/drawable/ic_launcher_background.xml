@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Full-bleed directional cobalt depth aligned to the 72x72dp adaptive mask -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="78.75"
+                android:endY="90"
+                android:startX="29.25"
+                android:startY="18"
+                android:type="linear">
+                <item
+                    android:color="#FF2274F8"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF0B57D0"
+                    android:offset="0.52" />
+                <item
+                    android:color="#FF073992"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle top-left radial ambient highlight -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="33.84"
+                android:centerY="29.52"
+                android:gradientRadius="48.96"
+                android:type="radial">
+                <item
+                    android:color="#4760A5FA"
+                    android:offset="0.0" />
+                <item
+                    android:color="#000B57D0"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

@@ -40,7 +40,21 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", "could not create user")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "email": email})
+	token, err := auth.NewToken()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "token generation failed")
+		return
+	}
+	if err := s.store.CreateToken(id, auth.HashToken(token), s.cfg.TokenTTL); err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "could not persist token")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"token":      token,
+		"token_type": "bearer",
+		"expires_in": int(s.cfg.TokenTTL.Seconds()),
+		"user":       map[string]any{"id": id, "email": email},
+	})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -74,10 +88,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, _ *store.User) {
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if token != "" {
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, u *store.User) {
+	if token := extractBearerToken(r); token != "" {
 		_ = s.store.DeleteToken(auth.HashToken(token))
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	s.att.InvalidateUser(u.ID)
+	w.WriteHeader(http.StatusNoContent)
 }

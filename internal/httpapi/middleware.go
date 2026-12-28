@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,17 +18,20 @@ type ctxKey int
 
 const userKey ctxKey = 1
 
-// requireUser authenticates the request via bearer token (Authorization:
-// Bearer <token> or ?access_token= for SSE clients that cannot set headers).
+func extractBearerToken(r *http.Request) string {
+	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(hdr) < 7 || !strings.EqualFold(hdr[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(hdr[7:])
+}
+
+// requireUser authenticates the request strictly via Authorization: Bearer <token>.
 func (s *Server) requireUser(next func(http.ResponseWriter, *http.Request, *store.User)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		token := extractBearerToken(r)
 		if token == "" {
-			token = r.URL.Query().Get("access_token")
-		}
-		if token == "" {
-			writeErr(w, http.StatusUnauthorized, "unauthorized",
-				"missing bearer token (Authorization: Bearer <token> or ?access_token=)")
+			writeErr(w, http.StatusUnauthorized, "unauthorized", "missing bearer token")
 			return
 		}
 		u, err := s.store.UserByToken(auth.HashToken(token))
@@ -38,9 +43,40 @@ func (s *Server) requireUser(next func(http.ResponseWriter, *http.Request, *stor
 	}
 }
 
-func userFrom(ctx context.Context) *store.User {
-	u, _ := ctx.Value(userKey).(*store.User)
-	return u
+func (s *Server) limitIP(lim *rateLimiter, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.cfg.DisableRateLimit && lim != nil && !lim.allow(clientIP(r)) {
+			w.Header().Set("Retry-After", "5")
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests; please wait a moment")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) limitUser(lim *rateLimiter, next func(http.ResponseWriter, *http.Request, *store.User)) func(http.ResponseWriter, *http.Request, *store.User) {
+	return func(w http.ResponseWriter, r *http.Request, u *store.User) {
+		if !s.cfg.DisableRateLimit && lim != nil && !lim.allow("u:"+strconv.FormatInt(u.ID, 10)) {
+			w.Header().Set("Retry-After", "5")
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many requests; please wait a moment")
+			return
+		}
+		next(w, r, u)
+	}
+}
+
+func clientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if first, _, ok := strings.Cut(xff, ","); ok {
+			return strings.TrimSpace(first)
+		}
+		return xff
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 type statusRecorder struct {
@@ -58,6 +94,16 @@ func (r *statusRecorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
@@ -82,11 +128,10 @@ func (s *Server) logMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func writeErr(w http.ResponseWriter, code int, kind, msg string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]string{"code": kind, "message": msg},
+func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{
+		"error": msg,
+		"code":  code,
 	})
 }
 

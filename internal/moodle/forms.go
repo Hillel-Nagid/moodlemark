@@ -27,13 +27,13 @@ type Form struct {
 }
 
 var (
-	formButtonRe = regexp.MustCompile(`(?i)submit|attendance|present|save`)
+	formButtonRe = regexp.MustCompile(`(?i)submit|attendance|present|save|שמור|שלח|אישור|נוכחות|נוכח|דווח`)
 	formSkipRe   = regexp.MustCompile(`(?i)login|logout|search|enrol|forgot`)
-	presentRe    = regexp.MustCompile(`(?i)present`)
+	presentRe    = regexp.MustCompile(`(?i)present|נוכח|נוכחת`)
 )
 
 // CandidateForm scans the page for a form that looks like a manual
-// attendance submission, skipping login, search and enrollment forms.
+// attendance submission, skipping login, search, enrollment, and password forms.
 // The best-scoring candidate is returned; nil when none is found.
 func CandidateForm(pageURL, body string) *Form {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
@@ -74,6 +74,11 @@ func CandidateForm(pageURL, body string) *Form {
 				f.Hidden[name] = val
 			case "radio":
 				label := strings.TrimSpace(in.Closest("label").Text())
+				if label == "" {
+					if id, ok := in.Attr("id"); ok && id != "" {
+						label = strings.TrimSpace(fm.Find(`label[for="` + id + `"]`).Text())
+					}
+				}
 				if label == "" {
 					label, _ = in.Attr("aria-label")
 				}

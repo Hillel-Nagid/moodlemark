@@ -1,12 +1,9 @@
 package moodle
 
 // SSO login support: drives redirect/form-based single sign-on chains
-// (SAML/SimpleSAMLphp, Shibboleth-style) that real university Moodles use.
-// The flow: the Moodle login URL redirects to an IdP login page; we post the
-// stored email+password to the IdP's credentials form (choosing the real
-// password form, not OTP-only variants), then follow hidden-field relay
-// forms (SAML POST binding) back into the Moodle SP, which establishes the
-// MoodleSession cookie in our jar.
+// (SAML/SimpleSAMLphp, Shibboleth-style) that university Moodles use.
+// Detects both OTP-only IdP pages and 2-step MFA/OTP challenges after password
+// submission, returning ErrNeedsOTP cleanly.
 
 import (
 	"context"
@@ -19,8 +16,8 @@ import (
 )
 
 var (
-	// ErrNeedsOTP means the login page only offers OTP/MFA entry.
-	ErrNeedsOTP = errors.New("moodle login requires an OTP code (MFA); cannot proceed with password only")
+	// ErrNeedsOTP means the IdP requires an OTP/MFA code and cannot proceed with email+password alone.
+	ErrNeedsOTP = errors.New("moodle login requires an OTP/MFA verification code")
 )
 
 type ssoCredsForm struct {
@@ -52,10 +49,7 @@ func findSSOCredsForm(pageURL, body string) *ssoCredsForm {
 			if strings.EqualFold(name, "password") {
 				passField = name
 			}
-			if strings.Contains(strings.ToLower(title), "otp") {
-				otpHint = true
-			}
-			if l := strings.ToLower(name); strings.Contains(l, "otp") {
+			if looksLikeOTPAttr(name) || looksLikeOTPAttr(title) {
 				otpHint = true
 			}
 		})
@@ -63,8 +57,6 @@ func findSSOCredsForm(pageURL, body string) *ssoCredsForm {
 			return
 		}
 		if passField == "" {
-			// No field named "password". An OTP-titled field means this is
-			// an OTP/MFA entry form, not a credentials form.
 			if otpHint {
 				return
 			}
@@ -133,8 +125,22 @@ func findSSOCredsForm(pageURL, body string) *ssoCredsForm {
 	return best
 }
 
-// findOTPSign reports whether the page's only password-style forms are
-// OTP/MFA entry forms (no password+username combination exists).
+func looksLikeOTPAttr(s string) bool {
+	l := strings.ToLower(strings.TrimSpace(s))
+	if l == "" {
+		return false
+	}
+	for _, kw := range []string{"otp", "totp", "mfa", "2fa", "one-time-code", "o_password", "verification_code", "authcode", "smscode", "sms_code", "passcode"} {
+		if strings.Contains(l, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// findOTPSign reports whether the page presents an OTP/MFA challenge without a
+// usable username+password credentials form (covers both OTP-only IdP pages
+// and 2-step MFA prompts rendered after password submission).
 func findOTPSign(pageURL, body string) bool {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
@@ -145,27 +151,28 @@ func findOTPSign(pageURL, body string) bool {
 	doc.Find("form").Each(func(_ int, fm *goquery.Selection) {
 		passOK := false
 		otpish := false
-		userField := false
-		fm.Find(`input[type="password"]`).Each(func(_ int, in *goquery.Selection) {
-			name, _ := in.Attr("name")
-			title, _ := in.Attr("title")
-			if strings.EqualFold(name, "password") {
-				passOK = true
-			}
-			if strings.Contains(strings.ToLower(title), "otp") || strings.Contains(strings.ToLower(name), "otp") {
-				otpish = true
-			}
-		})
 		fm.Find("input").Each(func(_ int, in *goquery.Selection) {
 			typ := strings.ToLower(attrDefault(in, "type", "text"))
+			if typ == "hidden" || typ == "submit" || typ == "button" {
+				return
+			}
 			name, _ := in.Attr("name")
-			if (typ == "text" || typ == "email" || typ == "tel") && name != "" && !strings.EqualFold(name, "lang") && !strings.EqualFold(name, "type") {
-				userField = true
+			id, _ := in.Attr("id")
+			title, _ := in.Attr("title")
+			placeholder, _ := in.Attr("placeholder")
+			autocomplete, _ := in.Attr("autocomplete")
+
+			if typ == "password" && strings.EqualFold(name, "password") {
+				passOK = true
+			}
+			if looksLikeOTPAttr(name) || looksLikeOTPAttr(id) || looksLikeOTPAttr(title) ||
+				looksLikeOTPAttr(placeholder) || looksLikeOTPAttr(autocomplete) {
+				otpish = true
 			}
 		})
 		if passOK {
 			credsSeen = true
-		} else if otpish && userField {
+		} else if otpish {
 			otpSeen = true
 		}
 	})
@@ -221,14 +228,29 @@ func findRelayForm(pageURL, body string) (action string, values url.Values, ok b
 }
 
 // loginSSO posts credentials to the IdP form found on page and follows relay
-// hops back into Moodle. Returns the final response of the chain.
+// hops back into Moodle.
 func (s *Session) loginSSO(ctx context.Context, page *Response, email, password string) error {
 	f := findSSOCredsForm(page.FinalURL, page.Body)
 	if f == nil {
 		if findOTPSign(page.FinalURL, page.Body) {
 			return ErrNeedsOTP
 		}
-		// Maybe an IdP session carried us straight through.
+		// Follow any immediate relay (e.g. reused IdP session).
+		resp := page
+		for hop := 0; hop < 8; hop++ {
+			action, values, ok := findRelayForm(resp.FinalURL, resp.Body)
+			if !ok {
+				break
+			}
+			var err error
+			resp, err = s.do(ctx, http.MethodPost, action, values, resp.FinalURL)
+			if err != nil {
+				return err
+			}
+			if findOTPSign(resp.FinalURL, resp.Body) {
+				return ErrNeedsOTP
+			}
+		}
 		if alive, err := s.IsAlive(ctx); err == nil && alive {
 			return nil
 		}
@@ -251,6 +273,10 @@ func (s *Session) loginSSO(ctx context.Context, page *Response, email, password 
 	if findSSOCredsForm(resp.FinalURL, resp.Body) != nil {
 		return ErrBadCredentials
 	}
+	// 2-step MFA/OTP prompt right after password submission.
+	if findOTPSign(resp.FinalURL, resp.Body) {
+		return ErrNeedsOTP
+	}
 	// Follow hidden-field relays (SAML POST binding) back into Moodle.
 	for hop := 0; hop < 8; hop++ {
 		action, values, ok := findRelayForm(resp.FinalURL, resp.Body)
@@ -260,6 +286,9 @@ func (s *Session) loginSSO(ctx context.Context, page *Response, email, password 
 		resp, err = s.do(ctx, http.MethodPost, action, values, resp.FinalURL)
 		if err != nil {
 			return err
+		}
+		if findOTPSign(resp.FinalURL, resp.Body) {
+			return ErrNeedsOTP
 		}
 	}
 	alive, err := s.IsAlive(ctx)
@@ -274,16 +303,19 @@ func (s *Session) loginSSO(ctx context.Context, page *Response, email, password 
 
 // loginStandard performs the classic Moodle login (logintoken + credentials
 // posted to /login/index.php).
-func (s *Session) loginStandard(ctx context.Context, page *Response, loginURL, email, password string) error {
+func (s *Session) loginStandard(ctx context.Context, loginToken, loginURL, email, password string) error {
 	form := url.Values{}
-	if m := loginTokenRe.FindStringSubmatch(page.Body); m != nil {
-		form.Set("logintoken", m[1])
+	if loginToken != "" {
+		form.Set("logintoken", loginToken)
 	}
 	form.Set("username", email)
 	form.Set("password", password)
 	resp, err := s.do(ctx, http.MethodPost, loginURL, form, loginURL)
 	if err != nil {
 		return err
+	}
+	if findOTPSign(resp.FinalURL, resp.Body) {
+		return ErrNeedsOTP
 	}
 	return assertLoginOK(resp)
 }

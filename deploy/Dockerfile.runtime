@@ -1,0 +1,27 @@
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -r moodlemark && useradd -r -g moodlemark -d /var/lib/moodlemark -s /usr/sbin/nologin moodlemark \
+    && mkdir -p /var/lib/moodlemark \
+    && chown -R moodlemark:moodlemark /var/lib/moodlemark
+
+COPY moodlemark /usr/local/bin/moodlemark
+RUN chmod 0755 /usr/local/bin/moodlemark
+
+WORKDIR /var/lib/moodlemark
+ENV ADDR=":9623" \
+    DB_PATH="/var/lib/moodlemark/moodlemark.db" \
+    KEY_FILE="/var/lib/moodlemark/moodlemark.key" \
+    APK_PATH="/var/lib/moodlemark/moodlemark-release.apk"
+
+USER moodlemark
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:9623/healthz || exit 1
+
+EXPOSE 9623
+ENTRYPOINT ["/usr/local/bin/moodlemark"]

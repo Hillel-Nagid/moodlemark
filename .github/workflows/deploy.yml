@@ -1,0 +1,71 @@
+# Builds & tests the Go backend and signed Android APK (:app),
+# then deploys the Dockerized service + APK to the production server.
+#
+# Required repository secrets:
+#   - DEPLOY_SSH_KEY:            SSH private key for ubuntu@84.13.75.208
+#   - ANDROID_KEYSTORE_BASE64:   base64-encoded moodlemark-release.jks
+#   - ANDROID_KEYSTORE_PASSWORD: password for moodlemark-release.jks
+#   - ANDROID_KEY_ALIAS:         key alias in moodlemark-release.jks (default: moodlemark)
+#   - ANDROID_KEY_PASSWORD:      key password (defaults to ANDROID_KEYSTORE_PASSWORD)
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Run Go unit & integration tests
+        run: go test -race ./internal/... -count=1
+
+      - name: Prepare Android release keystore and build signed APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p dist
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/moodlemark-release.jks
+            export ANDROID_KEYSTORE_PATH=/tmp/moodlemark-release.jks
+            (cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease)
+            cp android/app/build/outputs/apk/release/app-release.apk dist/moodlemark-release.apk
+            rm -f /tmp/moodlemark-release.jks
+          else
+            echo "Warning: ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD not set; running unit tests only"
+            (cd android && ./gradlew :app:testDebugUnitTest)
+          fi
+
+      - name: Deploy Docker container & signed APK to production server
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: 84.13.75.208
+          DEPLOY_USER: ubuntu
+        run: |
+          if [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "DEPLOY_SSH_KEY secret is not set" >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          umask 077
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          export SSH_KEY_FILE=~/.ssh/deploy_key
+          chmod +x deploy/deploy.sh
+          ./deploy/deploy.sh

@@ -1,37 +1,118 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Moodlemark</string>
-    <string name="server_and_account">Server &amp; account</string>
-    <string name="server_url_hint">Server URL (e.g. http://192.168.1.20:9623)</string>
-    <string name="email_hint">Email</string>
+    <string name="app_name">MoodleMark</string>
+
+    <!-- Auth / Welcome -->
+    <string name="welcome_subtitle">Mark Moodle attendance before the QR expires.</string>
+    <string name="tab_sign_in">Sign in</string>
+    <string name="tab_create_account">Create account</string>
+    <string name="email_hint">Email address</string>
     <string name="password_hint">Password</string>
-    <string name="log_in">Log in</string>
-    <string name="log_out">Log out</string>
-    <string name="logged_in_as">Logged in as %1$s</string>
-    <string name="warm_card_title">Your Moodles</string>
-    <string name="moodle_list_placeholder">Log in to see your Moodles.</string>
-    <string name="moodle_list_empty">No Moodle with credentials yet — register one below.</string>
-    <string name="warm_now">Warm selected session</string>
-    <string name="warm_result_placeholder">Pick a Moodle and warm it before class, so opening a link is a single round trip.</string>
-    <string name="warm_none">No Moodle with credentials yet — register one below.</string>
-    <string name="add_moodle_url_hint">Moodle URL (e.g. https://moodle.example.com)</string>
-    <string name="add_moodle_email_hint">Moodle email</string>
-    <string name="add_moodle_password_hint">Moodle password</string>
-    <string name="add_moodle_button">Add Moodle / update credentials</string>
-    <string name="add_moodle_done">Moodle added and credentials stored — sessions can be warmed now.</string>
-    <string name="add_moodle_failed">Adding Moodle failed: %1$s</string>
-    <string name="all_fields_required">All fields are required</string>
-    <string name="mark_card_title">Mark attendance</string>
-    <string name="link_hint">Attendance link (paste or share from a QR scanner)</string>
-    <string name="mark_now">Mark now</string>
-    <string name="share_hint">Tip: in your QR scanner, share the scanned link to Moodlemark and marking starts automatically.</string>
-    <string name="login_failed">Login failed: %1$s</string>
-    <string name="not_logged_in">Log in first</string>
-    <string name="link_required">Paste or share an attendance link first</string>
-    <string name="marking_started">Marking attendance…</string>
-    <string name="no_server_configured">Configure the server URL first</string>
-    <string name="notifications_needed">Allow notifications to see the marking result</string>
-    <string name="last_result">Last result: %1$s</string>
-    <string name="share_no_account">Log in first — the link was saved in the Mark field</string>
-    <color name="ic_launcher_background">#0B57D0</color>
+    <string name="password_helper_signup">At least 8 characters</string>
+    <string name="action_sign_in">Sign in</string>
+    <string name="action_create_account">Create account</string>
+    <string name="signing_in">Signing in…</string>
+    <string name="creating_account">Creating account…</string>
+    <string name="server_footer_label">Server: %1$s</string>
+    <string name="action_change">Change</string>
+    <string name="error_fill_credentials">Enter your email and password.</string>
+    <string name="error_password_short">Password must be at least 8 characters.</string>
+    <string name="error_session_expired">Your session expired. Please sign in again.</string>
+
+    <!-- First-time Moodle setup & Add/Edit Moodle -->
+    <string name="connect_moodle_title">Connect your Moodle</string>
+    <string name="connect_moodle_subtitle">Enter your university Moodle details once. We will verify your login immediately so it is ready before class.</string>
+    <string name="edit_moodle_title">Edit Moodle</string>
+    <string name="add_moodle_title">Add Moodle</string>
+    <string name="moodle_url_hint">Moodle URL (e.g. https://moodle.university.edu)</string>
+    <string name="moodle_name_hint">Display name (optional)</string>
+    <string name="moodle_email_hint">Moodle email or username</string>
+    <string name="moodle_password_hint">Moodle password</string>
+    <string name="moodle_password_optional_hint">New Moodle password (leave blank to keep)</string>
+    <string name="encryption_note">Encrypted at rest with AES-256-GCM. Revoke your session or remove this Moodle anytime.</string>
+    <string name="action_connect_verify">Connect &amp; verify</string>
+    <string name="action_save_verify">Save &amp; verify</string>
+    <string name="verifying_moodle">Verifying login with Moodle…</string>
+    <string name="error_moodle_fields_required">Enter your Moodle URL, email, and password.</string>
+    <string name="error_invalid_url">Enter a valid URL starting with https:// or http://.</string>
+
+    <!-- Home -->
+    <string name="eyebrow_attendance">Attendance</string>
+    <string name="action_scan_qr">Scan Attendance QR</string>
+    <string name="action_paste_link">Paste attendance link</string>
+    <string name="share_tip">Or share any QR link directly from your camera app.</string>
+    <string name="eyebrow_active_moodle">Connected Moodle</string>
+    <string name="action_prepare">Prepare</string>
+    <string name="preparing_session">Preparing…</string>
+    <string name="manage_moodles_hint">Tap to switch or manage</string>
+    <string name="manage_moodles_count">%1$d connected · Tap to switch or manage</string>
+    <string name="status_ready">Ready</string>
+    <string name="status_ready_ago">Ready · %1$s</string>
+    <string name="status_stale">Session expired</string>
+    <string name="status_none">Not prepared</string>
+    <string name="status_needs_attention">Needs attention</string>
+
+    <!-- Notifications contextual banner -->
+    <string name="notif_banner_title">Get instant confirmation alerts</string>
+    <string name="notif_banner_body">Enable notifications so you see confirmation even if you switch apps or lock your phone.</string>
+    <string name="action_enable">Enable</string>
+    <string name="action_not_now">Not now</string>
+
+    <!-- Live marking & results -->
+    <string name="marking_title">Marking attendance…</string>
+    <string name="marking_connecting">Connecting to server…</string>
+    <string name="action_scan_again">Scan again</string>
+    <string name="action_update_credentials">Update credentials</string>
+    <string name="action_add_moodle">Connect Moodle</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="share_saved_sign_in">Sign in to mark the shared attendance link.</string>
+    <string name="scanner_unavailable">Built-in scanner unavailable on this device — paste the link instead.</string>
+    <string name="scanner_no_url">No valid link found in that QR code.</string>
+
+    <!-- Recent activity -->
+    <string name="eyebrow_recent_activity">Recent Activity</string>
+    <string name="history_empty">Your verified attendance confirmations will appear here.</string>
+    <string name="history_loading">Loading recent activity…</string>
+    <string name="cd_refresh">Refresh</string>
+    <string name="cd_settings">Settings</string>
+
+    <!-- Paste link sheet -->
+    <string name="paste_sheet_title">Paste attendance link</string>
+    <string name="paste_link_hint">https://moodle…/attendance…</string>
+    <string name="action_paste_clipboard">Paste from clipboard</string>
+    <string name="action_mark_attendance">Mark attendance</string>
+    <string name="error_paste_valid_link">Paste a valid Moodle attendance link.</string>
+    <string name="clipboard_empty">Clipboard has no link.</string>
+
+    <!-- Manage Moodles sheet -->
+    <string name="manage_moodles_title">Your Moodles</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_clear_session">Clear session</string>
+    <string name="action_remove">Remove</string>
+    <string name="badge_active">Active</string>
+    <string name="confirm_remove_title">Remove %1$s?</string>
+    <string name="confirm_remove_body">This permanently deletes the stored Moodle credentials and active session from the server.</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="session_cleared">Active session cleared.</string>
+    <string name="moodle_removed">Moodle removed.</string>
+
+    <!-- Settings sheet -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_account_label">Account</string>
+    <string name="settings_moodles_row">Connected Moodles</string>
+    <string name="settings_notifications_row">Notifications</string>
+    <string name="settings_notifications_on">Enabled</string>
+    <string name="settings_notifications_off">Off · Tap to enable</string>
+    <string name="settings_server_row">Server address</string>
+    <string name="settings_security_title">Privacy &amp; security</string>
+    <string name="settings_security_body">Moodle credentials are encrypted at rest (AES-256-GCM). MoodleMark never requests SMS, camera, contacts, or location permissions.</string>
+    <string name="action_sign_out">Sign out</string>
+    <string name="version_label">MoodleMark v%1$s</string>
+
+    <!-- Server URL sheet -->
+    <string name="server_sheet_title">Server address</string>
+    <string name="server_sheet_subtitle">Use the hosted MoodleMark server or enter your own self-hosted URL.</string>
+    <string name="server_url_hint">https://mark.syncer.net</string>
+    <string name="action_save">Save</string>
+    <string name="action_reset_default">Reset to default</string>
 </resources>

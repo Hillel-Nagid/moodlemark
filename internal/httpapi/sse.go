@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -70,9 +71,12 @@ func heartbeat(s *sseWriter, stop <-chan struct{}) {
 }
 
 func validLink(link string) bool {
-	if len(link) > 2048 {
+	if len(link) == 0 || len(link) > 2048 {
 		return false
 	}
-	l := strings.ToLower(link)
-	return strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://")
+	u, err := url.Parse(strings.TrimSpace(link))
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
 }

@@ -10,7 +10,10 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+android/keystore.properties
 android/.kotlin/
 android/captures/
 *.apk
 *.aab
+*.jks
+*.keystore

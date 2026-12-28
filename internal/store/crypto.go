@@ -9,13 +9,18 @@ import (
 	"os"
 )
 
-// LoadOrCreateKey returns the 256-bit master key, creating it on first use.
+// LoadOrCreateKey returns the 256-bit master key, creating it only when the file
+// does not exist. Non-ENOENT read errors are surfaced instead of clobbering.
 func LoadOrCreateKey(path string) ([]byte, error) {
-	if b, err := os.ReadFile(path); err == nil {
+	b, err := os.ReadFile(path)
+	if err == nil {
 		if len(b) != 32 {
 			return nil, errors.New("key file must hold exactly 32 bytes")
 		}
 		return b, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {

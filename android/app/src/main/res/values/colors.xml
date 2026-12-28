@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Flat neutral paper canvas & crisp surfaces (Light) -->
+    <color name="bg_canvas">#F7F8FA</color>
+    <color name="bg_surface">#FFFFFF</color>
+    <color name="bg_surface_subtle">#F1F3F6</color>
+    <color name="border_hairline">#E2E6ED</color>
+
+    <!-- Slate ink hierarchy -->
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#475569</color>
+    <color name="text_muted">#64748B</color>
+
+    <!-- Single disciplined cobalt accent -->
+    <color name="brand_primary">#0B57D0</color>
+    <color name="brand_on_primary">#FFFFFF</color>
+    <color name="brand_container">#E8F0FE</color>
+    <color name="brand_on_container">#0842A0</color>
+
+    <!-- Semantic status tokens (high-contrast Light) -->
+    <color name="status_ok_fg">#146C2E</color>
+    <color name="status_ok_bg">#E8F5EC</color>
+    <color name="status_warn_fg">#9A4A00</color>
+    <color name="status_warn_bg">#FEF3E6</color>
+    <color name="status_err_fg">#B3261E</color>
+    <color name="status_err_bg">#FCECEB</color>
+    <color name="status_neutral_fg">#475569</color>
+    <color name="status_neutral_bg">#EEF1F5</color>
+
+    <!-- Adaptive launcher icon background -->
+    <color name="ic_launcher_background">#0B57D0</color>
+</resources>

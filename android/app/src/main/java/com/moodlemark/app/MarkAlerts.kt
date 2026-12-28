@@ -1,0 +1,181 @@
+package com.moodlemark.app
+
+/**
+ * Translates MoodleMark v2 API codes and SSE steps into calm, honest,
+ * student-facing copy — zero backend or networking jargon.
+ */
+object MarkAlerts {
+
+    enum class Tone { SUCCESS, WARNING, ERROR }
+
+    enum class RecoveryAction { NONE, SCAN_AGAIN, UPDATE_CREDENTIALS, ADD_MOODLE }
+
+    data class Alert(
+        val tone: Tone,
+        val title: String,
+        val subtitle: String,
+        val action: RecoveryAction = RecoveryAction.NONE,
+    ) {
+        val isSuccess: Boolean get() = tone == Tone.SUCCESS
+        val isWarning: Boolean get() = tone == Tone.WARNING
+    }
+
+    fun fromResult(result: MarkResult): Alert {
+        val code = result.code.ifBlank {
+            when {
+                result.status == "confirmed" && result.method == "already" -> "already_marked"
+                result.status == "confirmed" -> "confirmed"
+                result.status == "timeout" -> "window_expired"
+                else -> "failed"
+            }
+        }
+        val prefix = if (result.moodleName.isNotBlank()) "${result.moodleName} · " else ""
+        val dur = TimeFormat.formatDuration(result.durationMs)
+        val inDur = if (dur.isNotBlank()) " in $dur" else ""
+
+        return when (code) {
+            "confirmed" -> {
+                val desc = if (result.method == "form" || result.method == "manual") {
+                    "Recorded via attendance form$inDur"
+                } else {
+                    "Marked present$inDur"
+                }
+                Alert(
+                    tone = Tone.SUCCESS,
+                    title = "Attendance confirmed",
+                    subtitle = "$prefix$desc",
+                )
+            }
+
+            "already_marked" -> Alert(
+                tone = Tone.SUCCESS,
+                title = "Already marked present",
+                subtitle = "$prefix${result.detail.ifBlank { "Your attendance for this session was already recorded." }}",
+            )
+
+            "window_expired" -> Alert(
+                tone = Tone.WARNING,
+                title = "QR code expired",
+                subtitle = result.detail.ifBlank {
+                    "This attendance window closed before it could be recorded. Scan a fresh QR code."
+                },
+                action = RecoveryAction.SCAN_AGAIN,
+            )
+
+            "bad_credentials" -> Alert(
+                tone = Tone.ERROR,
+                title = "Moodle sign-in failed",
+                subtitle = "${prefix}Your stored Moodle email or password was rejected. Update your credentials.",
+                action = RecoveryAction.UPDATE_CREDENTIALS,
+            )
+
+            "mfa_required" -> Alert(
+                tone = Tone.WARNING,
+                title = "Extra verification required",
+                subtitle = "${prefix}Your Moodle asked for two-factor verification that cannot run automatically.",
+                action = RecoveryAction.UPDATE_CREDENTIALS,
+            )
+
+            "password_required" -> Alert(
+                tone = Tone.WARNING,
+                title = "Session password required",
+                subtitle = "This class requires a separate attendance password from your lecturer.",
+                action = RecoveryAction.NONE,
+            )
+
+            "moodle_not_configured" -> Alert(
+                tone = Tone.WARNING,
+                title = "Moodle not connected",
+                subtitle = "Connect this Moodle site in MoodleMark first, then scan again.",
+                action = RecoveryAction.ADD_MOODLE,
+            )
+
+            "moodle_unreachable" -> Alert(
+                tone = Tone.ERROR,
+                title = "Couldn't reach Moodle",
+                subtitle = result.detail.ifBlank {
+                    "Your university's Moodle server didn't respond in time. Try scanning again."
+                },
+                action = RecoveryAction.SCAN_AGAIN,
+            )
+
+            "invalid_link" -> Alert(
+                tone = Tone.WARNING,
+                title = "Invalid attendance link",
+                subtitle = "That QR code doesn't contain a valid Moodle attendance link.",
+                action = RecoveryAction.SCAN_AGAIN,
+            )
+
+            "unconfirmed_page" -> Alert(
+                tone = Tone.WARNING,
+                title = "Couldn't verify attendance",
+                subtitle = result.detail.ifBlank {
+                    "Moodle opened the page, but didn't show an attendance confirmation."
+                },
+                action = RecoveryAction.SCAN_AGAIN,
+            )
+
+            else -> Alert(
+                tone = Tone.ERROR,
+                title = "Attendance not marked",
+                subtitle = result.detail.ifBlank { "Could not confirm attendance. Please try again." },
+                action = RecoveryAction.SCAN_AGAIN,
+            )
+        }
+    }
+
+    fun fromApiError(code: String, message: String): Alert = when (code) {
+        "bad_credentials" -> Alert(
+            tone = Tone.ERROR,
+            title = "Moodle sign-in failed",
+            subtitle = message.ifBlank { "Your Moodle email or password was rejected." },
+            action = RecoveryAction.UPDATE_CREDENTIALS,
+        )
+        "moodle_not_configured" -> Alert(
+            tone = Tone.WARNING,
+            title = "Moodle not connected",
+            subtitle = message.ifBlank { "Connect this Moodle site first." },
+            action = RecoveryAction.ADD_MOODLE,
+        )
+        "invalid_link" -> Alert(
+            tone = Tone.WARNING,
+            title = "Invalid attendance link",
+            subtitle = message.ifBlank { "Check the link and try again." },
+            action = RecoveryAction.SCAN_AGAIN,
+        )
+        else -> Alert(
+            tone = Tone.ERROR,
+            title = "Attendance not marked",
+            subtitle = message.ifBlank { "Could not complete request. Check your connection." },
+            action = RecoveryAction.SCAN_AGAIN,
+        )
+    }
+
+    /** Translates SSE step identifiers into plain, calm progress text. */
+    fun humanStep(step: String, detail: String): String = when (step.lowercase()) {
+        "session", "login", "warm" -> "Preparing Moodle session…"
+        "open", "fetch" -> "Opening attendance link…"
+        "submit", "form", "manual" -> "Submitting attendance form…"
+        "verify", "check" -> "Verifying confirmation…"
+        else -> detail.ifBlank { "Marking attendance…" }
+    }
+
+    /** Short outcome title for Recent Activity list rows. */
+    fun shortHistoryTitle(result: MarkResult): String = when (result.code) {
+        "confirmed" -> "Attendance confirmed"
+        "already_marked" -> "Already marked"
+        "window_expired" -> "QR code expired"
+        "bad_credentials" -> "Sign-in failed"
+        "mfa_required" -> "Verification required"
+        "password_required" -> "Password required"
+        "moodle_not_configured" -> "Moodle not connected"
+        "moodle_unreachable" -> "Moodle unreachable"
+        "invalid_link" -> "Invalid link"
+        "unconfirmed_page" -> "Unconfirmed"
+        else -> when (result.status) {
+            "confirmed" -> if (result.method == "already") "Already marked" else "Attendance confirmed"
+            "timeout" -> "QR code expired"
+            else -> "Not marked"
+        }
+    }
+}

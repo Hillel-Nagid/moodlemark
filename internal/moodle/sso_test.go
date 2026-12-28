@@ -1,10 +1,5 @@
 package moodle
 
-// Tests for SSO login chains against a HUJI-like rig: a Moodle SP that
-// redirects to a SimpleSAMLphp-style IdP whose login page offers three
-// forms (send-code, email+password, ID+OTP), a SAML POST relay back into
-// the SP, and IdP session reuse for subsequent logins.
-
 import (
 	"context"
 	"fmt"
@@ -20,8 +15,8 @@ type ssoRig struct {
 	idp    *httptest.Server
 
 	mu       sync.Mutex
-	sessions map[string]bool // moodle session cookie -> valid
-	idpAuth  map[string]bool // idp session cookie -> authenticated
+	sessions map[string]bool
+	idpAuth  map[string]bool
 	nextID   int
 }
 
@@ -32,7 +27,6 @@ func newSSORig(t *testing.T) *ssoRig {
 		idpAuth:  map[string]bool{},
 	}
 
-	// IdP: SimpleSAMLphp-style login + relay.
 	r.idp = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case "/simplesaml/loginuserpass.php":
@@ -49,11 +43,9 @@ func newSSORig(t *testing.T) *ssoRig {
 					writeRelayForm(w, r.moodle.URL+"/auth/saml2/sp/saml2-acs.php", r.moodle.URL+"/my/")
 					return
 				}
-				// Wrong credentials: re-render the login page (error omitted).
 				writeIdpLoginPage(w, req.URL.String())
 				return
 			}
-			// GET: an authenticated IdP session goes straight to the relay.
 			if c, err := req.Cookie("IDPSESS"); err == nil {
 				r.mu.Lock()
 				auth := r.idpAuth[c.Value]
@@ -71,7 +63,6 @@ func newSSORig(t *testing.T) *ssoRig {
 	}))
 	t.Cleanup(r.idp.Close)
 
-	// Moodle SP.
 	r.moodle = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case "/login/index.php":
@@ -123,7 +114,6 @@ func (r *ssoRig) sessionOK(req *http.Request) bool {
 	return r.sessions[c.Value]
 }
 
-// writeIdpLoginPage mirrors the real HUJI IdP: three forms.
 func writeIdpLoginPage(w http.ResponseWriter, action string) {
 	fmt.Fprintf(w, `<html><body>
 <form name="f1" id="f1" method="post" action="%s">
@@ -156,9 +146,13 @@ func writeRelayForm(w http.ResponseWriter, acs, relayState string) {
 </body></html>`, acs, relayState)
 }
 
+func newTestClient() *Client {
+	return NewClientWithConfig(ClientConfig{AllowPrivate: true})
+}
+
 func TestLoginSSOFullChain(t *testing.T) {
 	r := newSSORig(t)
-	c := NewClient()
+	c := newTestClient()
 	sess, err := c.NewSession(r.moodle.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +165,6 @@ func TestLoginSSOFullChain(t *testing.T) {
 	if err != nil || !alive {
 		t.Fatalf("session must be alive after SSO, alive=%v err=%v", alive, err)
 	}
-	// Opening a page through the same session works (the mark path).
 	resp, err := sess.Get(ctx, r.moodle.URL+"/my/")
 	if err != nil || !strings.Contains(resp.Body, "Dashboard") {
 		t.Fatalf("authenticated page open failed: %v", err)
@@ -180,7 +173,7 @@ func TestLoginSSOFullChain(t *testing.T) {
 
 func TestLoginSSOWrongPassword(t *testing.T) {
 	r := newSSORig(t)
-	c := NewClient()
+	c := newTestClient()
 	sess, _ := c.NewSession(r.moodle.URL)
 	_, err := sess.Login(context.Background(), "hillel@example.com", "wrong")
 	if err != ErrBadCredentials {
@@ -190,32 +183,28 @@ func TestLoginSSOWrongPassword(t *testing.T) {
 
 func TestLoginSSOReusesIdPSession(t *testing.T) {
 	r := newSSORig(t)
-	c := NewClient()
+	c := newTestClient()
 	ctx := context.Background()
 	sess, _ := c.NewSession(r.moodle.URL)
 	if _, err := sess.Login(ctx, "hillel@example.com", "Secret1!"); err != nil {
 		t.Fatalf("first login: %v", err)
 	}
 
-	// The Moodle session expires server-side, but the IdP session cookie is
-	// still in the jar: the next login must ride the SSO session instead of
-	// posting credentials again.
 	r.mu.Lock()
 	r.sessions = map[string]bool{}
 	r.mu.Unlock()
 
-	sess2, _ := c.NewSession(r.moodle.URL)
-	if _, err := sess2.Login(ctx, "hillel@example.com", "Secret1!"); err != nil {
+	// Re-login with the same jar should ride the IdP session straight through the relay.
+	if _, err := sess.Login(ctx, "hillel@example.com", "Secret1!"); err != nil {
 		t.Fatalf("re-login via idp session: %v", err)
 	}
-	alive, _ := sess2.IsAlive(ctx)
+	alive, _ := sess.IsAlive(ctx)
 	if !alive {
 		t.Fatal("session must be alive")
 	}
 }
 
 func TestLoginSSOOTPOnlyFailsCleanly(t *testing.T) {
-	// An IdP that only offers OTP entry must produce ErrNeedsOTP.
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `<html><body>
 <form method="post" action="">
@@ -230,9 +219,37 @@ func TestLoginSSOOTPOnlyFailsCleanly(t *testing.T) {
 	}))
 	defer moodle.Close()
 
-	c := NewClient()
+	c := newTestClient()
 	sess, _ := c.NewSession(moodle.URL)
 	if _, err := sess.Login(context.Background(), "hillel@example.com", "Secret1!"); err != ErrNeedsOTP {
 		t.Fatalf("want ErrNeedsOTP, got %v", err)
+	}
+}
+
+func TestLoginSSOTwoStepMFADetectedAfterPasswordPost(t *testing.T) {
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost {
+			fmt.Fprint(w, `<html><body>
+<form method="post" action="/verify">
+<input type="text" name="totp_code" autocomplete="one-time-code" placeholder="6-digit OTP"/>
+<button type="submit">Verify</button></form></body></html>`)
+			return
+		}
+		fmt.Fprint(w, `<html><body>
+<form method="post" action="/login">
+<input type="email" name="username"/>
+<input type="password" name="password"/>
+<button type="submit">Sign in</button></form></body></html>`)
+	}))
+	defer idp.Close()
+	moodle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, idp.URL+"/login", http.StatusSeeOther)
+	}))
+	defer moodle.Close()
+
+	c := newTestClient()
+	sess, _ := c.NewSession(moodle.URL)
+	if _, err := sess.Login(context.Background(), "user@example.com", "Secret1!"); err != ErrNeedsOTP {
+		t.Fatalf("want ErrNeedsOTP on 2-step MFA, got %v", err)
 	}
 }

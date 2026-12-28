@@ -1,0 +1,1223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#F8F9FB" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0F1115" media="(prefers-color-scheme: dark)" />
+  <title>MoodleMark — Mark Moodle attendance before the QR expires</title>
+  <meta name="description" content="Open-source Android app and server for fast, verified Moodle attendance marking. Connect your Moodle once, prepare your session before class, and scan or share any attendance QR." />
+  <link rel="canonical" href="{{.PublicURL}}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="MoodleMark" />
+  <meta property="og:title" content="MoodleMark — Mark Moodle attendance before the QR expires" />
+  <meta property="og:description" content="Open-source Android utility for fast, verified Moodle attendance marking. Direct signed APK with SHA-256 verification." />
+  <meta property="og:url" content="{{.PublicURL}}" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="MoodleMark — Mark Moodle attendance before the QR expires" />
+  <meta name="twitter:description" content="Open-source Android utility for fast, verified Moodle attendance marking. Direct signed APK with SHA-256 verification." />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="alternate icon" href="/favicon.ico" />
+  <style>
+    :root {
+      --bg: #F8F9FB;
+      --surface: #FFFFFF;
+      --surface-subtle: #F1F4F8;
+      --border: #E2E6ED;
+      --border-strong: #CBD5E1;
+      --ink: #0F172A;
+      --ink-secondary: #475569;
+      --ink-muted: #64748B;
+      --primary: #0B57D0;
+      --primary-hover: #0842A0;
+      --primary-ink: #FFFFFF;
+      --primary-tint: #EEF4FF;
+      --link: #0B57D0;
+      --ok: #146C2E;
+      --ok-bg: #E8F5EC;
+      --ok-border: #C3E6CE;
+      --warn: #9A4A00;
+      --warn-bg: #FEF3E6;
+      --warn-border: #F4D3AE;
+      --phone-shadow: 0 18px 40px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0F1115;
+        --surface: #171A21;
+        --surface-subtle: #1E232D;
+        --border: #262B36;
+        --border-strong: #363D4D;
+        --ink: #F1F5F9;
+        --ink-secondary: #B0BAC9;
+        --ink-muted: #8490A3;
+        --primary: #2563EB;
+        --primary-hover: #3B76F6;
+        --primary-ink: #FFFFFF;
+        --primary-tint: #182540;
+        --link: #7AB2FF;
+        --ok: #7EE29A;
+        --ok-bg: #122B1B;
+        --ok-border: #1F4A2F;
+        --warn: #FFB86C;
+        --warn-bg: #2D1F10;
+        --warn-border: #4D351A;
+        --phone-shadow: 0 20px 44px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      overflow-x: clip;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      overflow-x: clip;
+      background-color: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--link);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1080px;
+      margin: 0 auto;
+      padding-left: clamp(16px, 4vw, 32px);
+      padding-right: clamp(16px, 4vw, 32px);
+    }
+
+    /* Top Bar */
+    .topbar {
+      border-bottom: 1px solid var(--border);
+      background-color: var(--surface);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 60px;
+      padding-top: 10px;
+      padding-bottom: 10px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--ink);
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+      text-decoration: none;
+      flex-shrink: 0;
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .brand-mark {
+      width: 30px;
+      height: 30px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-mark svg {
+      width: 30px;
+      height: 30px;
+      display: block;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      min-width: 0;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 0.9rem;
+      font-weight: 500;
+    }
+
+    .nav-links a {
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+
+    .nav-links a:hover {
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    .nav-github {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.9rem;
+      font-weight: 500;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+
+    .nav-github:hover {
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    .nav-github svg {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+
+    /* Hero Section */
+    .hero {
+      padding-top: clamp(32px, 6vw, 68px);
+      padding-bottom: clamp(40px, 6vw, 72px);
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: clamp(28px, 5vw, 56px);
+      align-items: center;
+    }
+
+    .hero-copy {
+      min-width: 0;
+    }
+
+    .kicker {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin: 0 0 14px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .kicker-sep {
+      color: var(--border-strong);
+    }
+
+    h1 {
+      margin: 0 0 16px;
+      font-size: clamp(1.95rem, 4.1vw, 2.85rem);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      font-weight: 750;
+      color: var(--ink);
+    }
+
+    .lead {
+      margin: 0 0 26px;
+      font-size: clamp(1rem, 1.4vw, 1.08rem);
+      line-height: 1.62;
+      color: var(--ink-secondary);
+      max-width: 54ch;
+    }
+
+    /* Primary Download Card */
+    .download-card {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      width: 100%;
+      min-height: 48px;
+      padding: 12px 20px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background-color: var(--primary);
+      color: var(--primary-ink);
+      font-family: var(--sans);
+      font-size: 0.98rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color 0.15s ease;
+    }
+
+    .btn-primary:hover {
+      background-color: var(--primary-hover);
+      text-decoration: none;
+    }
+
+    .btn-primary svg {
+      width: 19px;
+      height: 19px;
+      flex-shrink: 0;
+    }
+
+    .apk-meta {
+      margin: 11px 0 0;
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 14px;
+    }
+
+    .meta-group {
+      white-space: nowrap;
+    }
+
+    .apk-meta code {
+      font-family: var(--mono);
+      font-size: 0.79rem;
+      color: var(--ink-secondary);
+    }
+
+    .unavailable-box {
+      padding: 14px 16px;
+      border-radius: 10px;
+      background-color: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn);
+      font-size: 0.9rem;
+      line-height: 1.5;
+    }
+
+    .unavailable-box strong {
+      display: block;
+      margin-bottom: 3px;
+    }
+
+    .unavailable-box a {
+      color: inherit;
+      text-decoration: underline;
+    }
+
+    .verify-details {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+
+    .verify-details summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      padding: 2px 0;
+    }
+
+    .verify-details summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .verify-details summary:hover {
+      color: var(--ink);
+    }
+
+    .chevron {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      color: var(--ink-muted);
+      transition: transform 0.15s ease;
+    }
+
+    details[open] > summary .chevron {
+      transform: rotate(180deg);
+    }
+
+    .verify-body {
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .kv-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .kv-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+
+    .kv-label a {
+      font-weight: 500;
+    }
+
+    .code-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      background-color: var(--surface-subtle);
+      border: 1px solid var(--border);
+    }
+
+    .code-value {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      line-height: 1.45;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-all;
+      user-select: all;
+    }
+
+    .btn-copy {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 10px;
+      min-height: 30px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background-color: var(--surface);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .btn-copy:hover {
+      background-color: var(--surface-subtle);
+    }
+
+    .btn-copy[data-copied="true"] {
+      border-color: var(--ok-border);
+      background-color: var(--ok-bg);
+      color: var(--ok);
+    }
+
+    .hero-reassure {
+      margin: 14px 0 0;
+      font-size: 0.84rem;
+      color: var(--ink-muted);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 14px;
+    }
+
+    .hero-reassure a {
+      font-weight: 500;
+    }
+
+    /* Real Android App Screenshot */
+    .preview-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-width: 0;
+    }
+
+    .phone-frame {
+      width: 100%;
+      max-width: 312px;
+      border-radius: 30px;
+      background-color: var(--surface);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--phone-shadow);
+      padding: 10px;
+    }
+
+    .phone-screen {
+      display: block;
+      border-radius: 21px;
+      background-color: var(--bg);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      line-height: 0;
+    }
+
+    .phone-screen img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .preview-caption {
+      margin: 12px 0 0;
+      font-size: 0.8rem;
+      color: var(--ink-muted);
+      text-align: center;
+    }
+
+    /* Sections */
+    .section {
+      padding-top: clamp(40px, 6vw, 64px);
+      padding-bottom: clamp(40px, 6vw, 64px);
+      border-top: 1px solid var(--border);
+    }
+
+    .section-head {
+      max-width: 60ch;
+      margin-bottom: 28px;
+    }
+
+    .section-head h2 {
+      margin: 0 0 8px;
+      font-size: clamp(1.35rem, 2.5vw, 1.7rem);
+      line-height: 1.22;
+      letter-spacing: -0.025em;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .section-head p {
+      margin: 0;
+      font-size: 0.96rem;
+      color: var(--ink-secondary);
+    }
+
+    /* How It Works 3-step grid */
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .step-card {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .step-num {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: var(--link);
+      background-color: var(--primary-tint);
+      width: fit-content;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .step-card h3 {
+      margin: 2px 0 0;
+      font-size: 1rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    .step-card p {
+      margin: 0;
+      font-size: 0.9rem;
+      line-height: 1.55;
+      color: var(--ink-secondary);
+    }
+
+    /* Security 2x2 grid */
+    .trust-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .trust-card {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+    }
+
+    .trust-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      background-color: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .trust-icon svg {
+      width: 18px;
+      height: 18px;
+      display: block;
+    }
+
+    .trust-body {
+      min-width: 0;
+    }
+
+    .trust-body h3 {
+      margin: 0 0 6px;
+      font-size: 0.98rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    .trust-body p {
+      margin: 0;
+      font-size: 0.89rem;
+      line-height: 1.55;
+      color: var(--ink-secondary);
+    }
+
+    /* Install + FAQ */
+    .install-faq-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+      gap: clamp(24px, 4vw, 44px);
+      align-items: start;
+    }
+
+    .install-box {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 22px;
+    }
+
+    .install-box h3 {
+      margin: 0 0 14px;
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+
+    .install-list {
+      margin: 0;
+      padding-left: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      font-size: 0.9rem;
+      color: var(--ink-secondary);
+    }
+
+    .install-list li {
+      padding-left: 4px;
+    }
+
+    .install-list strong {
+      color: var(--ink);
+    }
+
+    .install-note {
+      margin: 16px 0 0;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 0.83rem;
+      color: var(--ink-muted);
+    }
+
+    .faq-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .faq-item {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0 18px;
+    }
+
+    .faq-item summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 15px 0;
+      font-size: 0.94rem;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .faq-item summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .faq-item p {
+      margin: 0 0 16px;
+      font-size: 0.89rem;
+      line-height: 1.58;
+      color: var(--ink-secondary);
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      background-color: var(--surface);
+      padding: 22px 0;
+      font-size: 0.83rem;
+      color: var(--ink-muted);
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px 24px;
+    }
+
+    .footer-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .footer-meta code {
+      font-family: var(--mono);
+      font-size: 0.79rem;
+      color: var(--ink-secondary);
+    }
+
+    .footer-links {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+    }
+
+    .footer-links a {
+      color: var(--ink-secondary);
+      font-weight: 500;
+    }
+
+    .footer-links a:hover {
+      color: var(--ink);
+    }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 900px) {
+      .hero-grid {
+        grid-template-columns: 1fr;
+        gap: 32px;
+      }
+
+      .install-faq-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 760px) {
+      .steps-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .trust-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 680px) {
+      .nav-links {
+        display: none;
+      }
+
+      .topbar-right {
+        gap: 12px;
+      }
+
+      .download-card {
+        padding: 16px;
+      }
+
+      .code-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      .btn-copy {
+        align-self: flex-start;
+      }
+    }
+
+    @media (max-width: 360px) {
+      .nav-github span {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="mm_brand_bg" x1="10" y1="0" x2="54" y2="64" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#2274F8"/>
+                <stop offset="52%" stop-color="#0B57D0"/>
+                <stop offset="100%" stop-color="#073992"/>
+              </linearGradient>
+              <radialGradient id="mm_brand_glow" cx="22%" cy="16%" r="68%">
+                <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.28"/>
+                <stop offset="100%" stop-color="#0B57D0" stop-opacity="0"/>
+              </radialGradient>
+              <linearGradient id="mm_brand_rim" x1="32" y1="0" x2="32" y2="64" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+                <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+              </linearGradient>
+              <linearGradient id="mm_brand_qr" x1="13" y1="13" x2="51" y2="51" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#E0EEFF"/>
+                <stop offset="100%" stop-color="#8EC0FF"/>
+              </linearGradient>
+              <linearGradient id="mm_brand_chk" x1="34" y1="26" x2="36" y2="50" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FFFFFF"/>
+                <stop offset="100%" stop-color="#E5F0FF"/>
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="15" fill="url(#mm_brand_bg)"/>
+            <rect width="64" height="64" rx="15" fill="url(#mm_brand_glow)"/>
+            <rect x="13.5" y="13.5" width="15.5" height="15.5" rx="3.4" fill="none" stroke="url(#mm_brand_qr)" stroke-width="3.6"/>
+            <rect x="18.6" y="18.6" width="5.3" height="5.3" rx="1.3" fill="#FFFFFF"/>
+            <path d="M38.5 13.5 H46.5 A4 4 0 0 1 50.5 17.5 V21.5" fill="none" stroke="url(#mm_brand_qr)" stroke-width="3.6" stroke-linecap="round"/>
+            <path d="M13.5 39.5 V46.5 A4 4 0 0 0 17.5 50.5 H20.5" fill="none" stroke="url(#mm_brand_qr)" stroke-width="3.6" stroke-linecap="round"/>
+            <path d="M26.5 40.8 L34 48.3 L51 30.3" fill="none" stroke="#05215C" stroke-opacity="0.36" stroke-width="6.0" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M26.5 38.8 L34 46.3 L51 28.3" fill="none" stroke="url(#mm_brand_chk)" stroke-width="6.0" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" fill="none" stroke="url(#mm_brand_rim)" stroke-width="1.5"/>
+          </svg>
+        </span>
+        <span>MoodleMark</span>
+      </a>
+
+      <div class="topbar-right">
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#how-it-works">How it works</a>
+          <a href="#security">Security</a>
+          <a href="#install">Install</a>
+        </nav>
+
+        <a class="nav-github" href="{{.RepoURL}}" target="_blank" rel="noopener noreferrer" aria-label="View source on GitHub">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.05 1.53 1.05.9 1.57 2.35 1.12 2.92.86.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.27 2.75 1.05a9.35 9.35 0 0 1 5 0c1.91-1.32 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2Z" />
+          </svg>
+          <span>Source</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="kicker">
+            <span>Android 8.0+</span>
+            <span class="kicker-sep" aria-hidden="true">·</span>
+            <span>Open source</span>
+            <span class="kicker-sep" aria-hidden="true">·</span>
+            <span>v{{.Version}}</span>
+          </p>
+
+          <h1>Mark Moodle attendance before the QR expires.</h1>
+
+          <p class="lead">
+            Connect your university Moodle once and prepare your session before class. When the attendance QR appears, scan it in-app or share it from your camera to get verified confirmation in seconds.
+          </p>
+
+          <div class="download-card">
+            {{if .APKAvailable}}
+            <a class="btn-primary" href="/moodlemark.apk" download="MoodleMark.apk">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12" />
+                <path d="M7 10l5 5 5-5" />
+                <path d="M5 20h14" />
+              </svg>
+              <span>Download for Android (APK)</span>
+            </a>
+
+            <div class="apk-meta">
+              <span class="meta-group"><code>MoodleMark.apk</code> · v{{.Version}}{{if .APKSizeHuman}} · {{.APKSizeHuman}}{{end}}</span>
+              <span class="meta-group">Android 8.0+{{if .APKUpdatedAt}} · Updated {{.APKUpdatedAt}}{{end}}</span>
+            </div>
+            {{else}}
+            <div class="unavailable-box" role="alert">
+              <strong>Android APK is not currently hosted on this server.</strong>
+              Build the release APK from source on <a href="{{.RepoURL}}" target="_blank" rel="noopener noreferrer">GitHub</a> or check back after the next deployment.
+            </div>
+            {{end}}
+
+            <details class="verify-details">
+              <summary>
+                <span>{{if .APKAvailable}}Verify APK checksum &amp; server details{{else}}Server URL for existing app installs{{end}}</span>
+                <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" />
+                </svg>
+              </summary>
+
+              <div class="verify-body">
+                {{if and .APKAvailable .APKSHA256}}
+                <div class="kv-block">
+                  <div class="kv-label">
+                    <span>APK SHA-256 Checksum</span>
+                    <a href="/moodlemark.apk.sha256">Download .sha256</a>
+                  </div>
+                  <div class="code-row">
+                    <code class="code-value" id="shaValue">{{.APKSHA256}}</code>
+                    <button type="button" class="btn-copy" data-copy-target="shaValue">Copy SHA-256</button>
+                  </div>
+                </div>
+                {{end}}
+
+                <div class="kv-block">
+                  <div class="kv-label">
+                    <span>Server URL (pre-filled in APK; optional for self-hosting)</span>
+                  </div>
+                  <div class="code-row">
+                    <code class="code-value" id="serverUrlValue">{{.PublicURL}}</code>
+                    <button type="button" class="btn-copy" data-copy-target="serverUrlValue">Copy URL</button>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <p class="hero-reassure">
+            <span>Free &amp; open source · No camera permission required</span>
+            <a href="#security">How your login stays safe &rarr;</a>
+          </p>
+        </div>
+
+        <aside class="preview-wrap" aria-label="Android app screenshot">
+          <div class="phone-frame">
+            <picture class="phone-screen">
+              <source srcset="/assets/app-preview-dark.png" media="(prefers-color-scheme: dark)" />
+              <img
+                src="/assets/app-preview-light.png"
+                alt="MoodleMark Android app showing the Scan Attendance QR button, confirmed attendance status, connected university Moodle, and recent confirmations"
+                width="720"
+                height="1600"
+                loading="eager"
+                decoding="async"
+              />
+            </picture>
+          </div>
+          <p class="preview-caption">MoodleMark for Android · Material 3 light &amp; dark</p>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section" id="how-it-works">
+      <div class="container">
+        <div class="section-head">
+          <h2>How it works</h2>
+          <p>Three steps from install to verified attendance—no racing through university login redirects while the QR timer runs out.</p>
+        </div>
+
+        <div class="steps-grid">
+          <article class="step-card">
+            <span class="step-num">01</span>
+            <h3>Install the Android app</h3>
+            <p>Download the lightweight APK directly from this page, install it, and create an account. The server address is pre-filled.</p>
+          </article>
+
+          <article class="step-card">
+            <span class="step-num">02</span>
+            <h3>Connect your Moodle once</h3>
+            <p>Add your university Moodle URL and login. MoodleMark verifies your credentials right away and keeps your session ready during class.</p>
+          </article>
+
+          <article class="step-card">
+            <span class="step-num">03</span>
+            <h3>Scan or share the QR</h3>
+            <p>Use the built-in QR scanner or share a link from your camera app. MoodleMark handles both instant links and manual attendance forms and confirms the result on-screen and by notification.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="security">
+      <div class="container">
+        <div class="section-head">
+          <h2>Built for trust</h2>
+          <p>You are sideloading an Android APK and connecting a university account. Here is exactly how MoodleMark handles your data and verifies every mark.</p>
+        </div>
+
+        <div class="trust-grid">
+          <article class="trust-card">
+            <div class="trust-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="11" width="16" height="10" rx="2" />
+                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+              </svg>
+            </div>
+            <div class="trust-body">
+              <h3>Encrypted credentials &amp; instant revocation</h3>
+              <p>Moodle passwords are encrypted at rest with AES-256-GCM. You can revoke your active Moodle session or permanently delete your Moodle connection from the app at any time.</p>
+            </div>
+          </article>
+
+          <article class="trust-card">
+            <div class="trust-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="16 18 22 12 16 6" />
+                <polyline points="8 6 2 12 8 18" />
+              </svg>
+            </div>
+            <div class="trust-body">
+              <h3>Open source &amp; verifiable APK</h3>
+              <p>Every line of the Go server and Android client is public on <a href="{{.RepoURL}}" target="_blank" rel="noopener noreferrer">GitHub</a>. Verify the APK with its SHA-256 checksum, or self-host your own instance with Docker.</p>
+            </div>
+          </article>
+
+          <article class="trust-card">
+            <div class="trust-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                <path d="M9 12l2 2 4-4" />
+              </svg>
+            </div>
+            <div class="trust-body">
+              <h3>Minimal Android permissions</h3>
+              <p>Uses only Internet, optional Notifications, and Google Code Scanner (no Camera permission required). Never asks for SMS, contacts, storage, or location.</p>
+            </div>
+          </article>
+
+          <article class="trust-card">
+            <div class="trust-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10" />
+                <path d="M9 12l2 2 4-4" />
+              </svg>
+            </div>
+            <div class="trust-body">
+              <h3>Ground-truth confirmation</h3>
+              <p>Never guesses success. MoodleMark inspects the actual Moodle response page and immediately alerts you if a QR window expired, requires a password, or needs updated credentials.</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-head">
+          <h2>Installing the APK &amp; FAQ</h2>
+          <p>Direct Android installation takes under a minute.</p>
+        </div>
+
+        <div class="install-faq-grid">
+          <div class="install-box">
+            <h3>Install on Android</h3>
+            <ol class="install-list">
+              <li><strong>Download the APK</strong> using the button at the top of this page to save <code>MoodleMark.apk</code>.</li>
+              <li><strong>Allow installation from your browser</strong> if Android displays its standard unknown-apps prompt, then return to the installer.</li>
+              <li><strong>Open MoodleMark</strong>, create an account, and connect your university Moodle before class starts.</li>
+            </ol>
+            <p class="install-note">
+              Want to double-check the file first? Expand <strong>Verify APK checksum</strong> above to compare the SHA-256 hash against the downloaded file.
+            </p>
+          </div>
+
+          <div class="faq-list">
+            <details class="faq-item">
+              <summary>
+                <span>Why isn't MoodleMark on Google Play?</span>
+                <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" />
+                </svg>
+              </summary>
+              <p>MoodleMark is a small, open-source student utility. Publishing a signed APK directly keeps updates immediate and transparent: you can audit the entire Go and Kotlin codebase on GitHub and check the SHA-256 hash before installing.</p>
+            </details>
+
+            <details class="faq-item">
+              <summary>
+                <span>Does it work with university SSO &amp; MFA?</span>
+                <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" />
+                </svg>
+              </summary>
+              <p>Yes for standard Moodle logins and SAML/SSO redirect chains (such as SimpleSAMLphp). If your university enforces interactive multi-factor authentication on login, MoodleMark detects it and notifies you clearly instead of failing silently.</p>
+            </details>
+
+            <details class="faq-item">
+              <summary>
+                <span>What if the QR expires before I scan?</span>
+                <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" />
+                </svg>
+              </summary>
+              <p>MoodleMark reads Moodle's actual response page and immediately shows a clear <em>QR window expired</em> message in the app and notification shade so you never assume you were marked when you weren't.</p>
+            </details>
+
+            <details class="faq-item">
+              <summary>
+                <span>Can I host my own server?</span>
+                <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" />
+                </svg>
+              </summary>
+              <p>Yes. The backend is a single Go binary (or Docker container) using SQLite. In the Android app, tap <strong>Change server</strong> on the sign-in screen or in Settings to point it at your own instance.</p>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div class="footer-meta">
+        <strong>MoodleMark</strong>
+        <span>v{{.Version}}</span>
+        <span aria-hidden="true">·</span>
+        <code>{{.Host}}</code>
+      </div>
+      <div class="footer-links">
+        <a href="{{.RepoURL}}" target="_blank" rel="noopener noreferrer">GitHub</a>
+        {{if .APKAvailable}}<a href="/moodlemark.apk.sha256">APK Checksum</a>{{end}}
+        <a href="/?format=json">API status</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      function copyText(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+          return navigator.clipboard.writeText(text);
+        }
+        return new Promise(function (resolve, reject) {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-9999px';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          try {
+            var ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            if (ok) resolve();
+            else reject(new Error('execCommand copy failed'));
+          } catch (err) {
+            document.body.removeChild(ta);
+            reject(err);
+          }
+        });
+      }
+
+      var copyButtons = document.querySelectorAll('[data-copy-target]');
+      for (var i = 0; i < copyButtons.length; i++) {
+        (function (btn) {
+          var defaultLabel = btn.textContent;
+          var timer = null;
+          btn.addEventListener('click', function () {
+            var targetId = btn.getAttribute('data-copy-target');
+            var el = targetId ? document.getElementById(targetId) : null;
+            if (!el) return;
+            var value = (el.textContent || '').trim();
+            if (!value) return;
+            copyText(value).then(function () {
+              btn.setAttribute('data-copied', 'true');
+              btn.textContent = 'Copied';
+              if (timer) clearTimeout(timer);
+              timer = setTimeout(function () {
+                btn.removeAttribute('data-copied');
+                btn.textContent = defaultLabel;
+              }, 1600);
+            }).catch(function () {
+              btn.textContent = 'Select & copy';
+              if (timer) clearTimeout(timer);
+              timer = setTimeout(function () {
+                btn.textContent = defaultLabel;
+              }, 1800);
+            });
+          });
+        })(copyButtons[i]);
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -10,147 +10,236 @@ import java.io.BufferedReader
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-class ApiException(val httpCode: Int, message: String) : Exception(message)
+class ApiException(
+    val httpCode: Int,
+    val errorCode: String,
+    override val message: String,
+) : Exception(message) {
+    val isUnauthorized: Boolean get() = httpCode == 401
+}
 
 /**
- * Client for the moodlemark server: login, session warm, and the streaming
- * attendance mark call.
+ * Singleton HTTP + SSE client for the MoodleMark v2 server API.
+ * Shares a single OkHttpClient connection pool so TLS/HTTP2 sockets stay warm.
  */
 object Api {
 
     private val JSON = "application/json; charset=utf-8".toMediaType()
+    private val EMPTY_JSON = "{}".toRequestBody(JSON)
 
-    private fun client(): OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(75, TimeUnit.SECONDS) // the server caps a mark at 60s
-        .retryOnConnectionFailure(true)
-        .build()
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(75, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     fun normalizeUrl(raw: String): String = raw.trim().trimEnd('/')
 
-    /** Logs in with email+password; returns the bearer token. */
-    fun login(serverUrl: String, email: String, password: String): String {
+    fun isValidHttpUrl(raw: String): Boolean {
+        val u = normalizeUrl(raw)
+        return (u.startsWith("https://") || u.startsWith("http://")) && u.length > 10 && !u.contains(" ")
+    }
+
+    /** 1-step registration returning a ready bearer session. */
+    fun register(serverUrl: String, email: String, password: String): AuthSession {
         val body = JSONObject().apply {
             put("email", email)
             put("password", password)
         }
-        val request = Request.Builder()
-            .url("$serverUrl/api/auth/login")
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/auth/register")
             .post(body.toString().toRequestBody(JSON))
             .build()
-        client().newCall(request).execute().use { resp ->
-            val text = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) {
-                throw ApiException(resp.code, errorMessage(text, "login failed"))
-            }
-            val token = try {
-                JSONObject(text).getString("token")
-            } catch (e: JSONException) {
-                throw ApiException(resp.code, "unexpected login response")
-            }
-            return token
-        }
+        return executeAuth(req, "Could not create account")
     }
 
-    /** Warms the given Moodle session; returns the warm info. */
-    fun warm(serverUrl: String, token: String, moodleUrl: String): JSONObject {
-        val body = JSONObject().apply { put("moodle_url", moodleUrl) }
-        val request = Request.Builder()
-            .url("$serverUrl/api/warm")
+    fun login(serverUrl: String, email: String, password: String): AuthSession {
+        val body = JSONObject().apply {
+            put("email", email)
+            put("password", password)
+        }
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/auth/login")
+            .post(body.toString().toRequestBody(JSON))
+            .build()
+        return executeAuth(req, "Could not sign in")
+    }
+
+    fun logout(serverUrl: String, token: String) {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/auth/logout")
             .header("Authorization", "Bearer $token")
-            .post(body.toString().toRequestBody(JSON))
+            .post(EMPTY_JSON)
             .build()
-        client().newCall(request).execute().use { resp ->
-            val text = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) {
-                throw ApiException(resp.code, errorMessage(text, "warm failed"))
-            }
-            return org.json.JSONObject(text)
+        try {
+            httpClient.newCall(req).execute().close()
+        } catch (_: Exception) {
+            // Best-effort server revocation; local token is always cleared.
         }
     }
 
-    /** Lists the user's registered Moodles (with credential flag). */
-    fun listMoodles(serverUrl: String, token: String): org.json.JSONArray {
-        val request = Request.Builder()
-            .url("$serverUrl/api/moodles")
+    fun listMoodles(serverUrl: String, token: String): List<MoodleConnection> {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles")
             .header("Authorization", "Bearer $token")
             .get()
             .build()
-        client().newCall(request).execute().use { resp ->
+        httpClient.newCall(req).execute().use { resp ->
             val text = resp.body?.string() ?: ""
             if (!resp.isSuccessful) {
-                throw ApiException(resp.code, errorMessage(text, "could not list moodles"))
+                throw apiError(resp.code, text, "Could not load connected Moodles")
             }
-            return org.json.JSONArray(text)
+            return ApiParsers.parseMoodlesResponse(text)
         }
     }
 
-    /** Registers (or updates) a Moodle instance; returns it with its id. */
-    fun addMoodle(serverUrl: String, token: String, url: String, name: String): JSONObject {
+    /** Connects and immediately verifies a Moodle site on the server. */
+    fun addMoodle(
+        serverUrl: String,
+        token: String,
+        url: String,
+        name: String?,
+        moodleEmail: String,
+        moodlePassword: String,
+    ): MoodleConnection {
         val body = JSONObject().apply {
-            put("url", url)
-            put("name", name)
-        }
-        val request = Request.Builder()
-            .url("$serverUrl/api/moodles")
-            .header("Authorization", "Bearer $token")
-            .post(body.toString().toRequestBody(JSON))
-            .build()
-        client().newCall(request).execute().use { resp ->
-            val text = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) {
-                throw ApiException(resp.code, errorMessage(text, "could not add moodle"))
-            }
-            return JSONObject(text)
-        }
-    }
-
-    /** Stores the Moodle credentials for a registered Moodle id. */
-    fun putCredential(serverUrl: String, token: String, moodleId: Long, moodleEmail: String, moodlePassword: String) {
-        val body = JSONObject().apply {
-            put("moodle_email", moodleEmail)
+            put("url", normalizeUrl(url))
+            if (!name.isNullOrBlank()) put("name", name.trim())
+            put("moodle_email", moodleEmail.trim())
             put("moodle_password", moodlePassword)
         }
-        val request = Request.Builder()
-            .url("$serverUrl/api/moodles/$moodleId/credentials")
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles")
             .header("Authorization", "Bearer $token")
             .post(body.toString().toRequestBody(JSON))
             .build()
-        client().newCall(request).execute().use { resp ->
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not connect Moodle")
+            }
+            return ApiParsers.parseMoodle(JSONObject(text))
+        }
+    }
+
+    fun updateMoodle(
+        serverUrl: String,
+        token: String,
+        moodleId: Long,
+        name: String?,
+        moodleEmail: String?,
+        moodlePassword: String?,
+    ): MoodleConnection {
+        val body = JSONObject().apply {
+            if (!name.isNullOrBlank()) put("name", name.trim())
+            if (!moodleEmail.isNullOrBlank()) put("moodle_email", moodleEmail.trim())
+            if (!moodlePassword.isNullOrBlank()) put("moodle_password", moodlePassword)
+        }
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId")
+            .header("Authorization", "Bearer $token")
+            .put(body.toString().toRequestBody(JSON))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not update Moodle")
+            }
+            return ApiParsers.parseMoodle(JSONObject(text))
+        }
+    }
+
+    fun deleteMoodle(serverUrl: String, token: String, moodleId: Long) {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId")
+            .header("Authorization", "Bearer $token")
+            .delete()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 val text = resp.body?.string() ?: ""
-                throw ApiException(resp.code, errorMessage(text, "could not store credentials"))
+                throw apiError(resp.code, text, "Could not remove Moodle")
             }
         }
     }
 
-    /**
-     * Posts the attendance link and consumes the SSE stream. [onEvent] is
-     * called on the caller's thread for every streamed step and result
-     * event. Returns when the server delivers the result event and closes
-     * the stream.
-     */
+    fun revokeSession(serverUrl: String, token: String, moodleId: Long) {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId/session")
+            .header("Authorization", "Bearer $token")
+            .delete()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val text = resp.body?.string() ?: ""
+                throw apiError(resp.code, text, "Could not clear session")
+            }
+        }
+    }
+
+    /** Prepares (warms) one Moodle by id or all Moodles when [moodleId] is null. */
+    fun warm(serverUrl: String, token: String, moodleId: Long? = null): List<WarmItem> {
+        val body = JSONObject().apply {
+            if (moodleId != null && moodleId > 0L) put("moodle_id", moodleId)
+        }
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/warm")
+            .header("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody(JSON))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not prepare session")
+            }
+            return ApiParsers.parseWarmResponse(text)
+        }
+    }
+
+    fun getHistory(serverUrl: String, token: String, limit: Int = 20): List<MarkResult> {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/attendance/history?limit=$limit")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not load recent activity")
+            }
+            return ApiParsers.parseHistoryResponse(text)
+        }
+    }
+
+    /** Streams attendance marking steps and final result over SSE. */
     fun markStream(
         serverUrl: String,
         token: String,
         link: String,
+        moodleId: Long? = null,
         onEvent: (SseParser.Event) -> Unit,
     ) {
-        val body = JSONObject().apply { put("link", link) }
-        val request = Request.Builder()
-            .url("$serverUrl/api/attendance/mark")
+        val body = JSONObject().apply {
+            put("link", link)
+            if (moodleId != null && moodleId > 0L) put("moodle_id", moodleId)
+        }
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/attendance/mark")
             .header("Authorization", "Bearer $token")
             .header("Accept", "text/event-stream")
             .post(body.toString().toRequestBody(JSON))
             .build()
-        client().newCall(request).execute().use { resp ->
+        httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 val text = resp.body?.string() ?: ""
-                throw ApiException(resp.code, errorMessage(text, "mark request failed"))
+                throw apiError(resp.code, text, "Attendance request failed")
             }
             val contentType = resp.header("Content-Type") ?: ""
             if (!contentType.startsWith("text/event-stream")) {
-                throw IOException("expected an event stream, got $contentType")
+                throw IOException("Unexpected server response ($contentType)")
             }
             val parser = SseParser()
             BufferedReader(resp.body!!.byteStream().reader(Charsets.UTF_8)).use { reader ->
@@ -162,10 +251,22 @@ object Api {
         }
     }
 
-    private fun errorMessage(jsonText: String, fallback: String): String = try {
-        val err = JSONObject(jsonText).getJSONObject("error")
-        err.optString("message", fallback)
-    } catch (e: JSONException) {
-        fallback
+    private fun executeAuth(req: Request, fallback: String): AuthSession {
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, fallback)
+            }
+            return try {
+                ApiParsers.parseAuthSession(text)
+            } catch (_: JSONException) {
+                throw ApiException(resp.code, "bad_response", "Unexpected response from server")
+            }
+        }
+    }
+
+    private fun apiError(httpCode: Int, body: String, fallback: String): ApiException {
+        val (msg, code) = ApiParsers.parseError(body, fallback)
+        return ApiException(httpCode, code, msg)
     }
 }

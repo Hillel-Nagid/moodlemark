@@ -1,171 +1,102 @@
-# moodlemark
+# MoodleMark
 
-A Go service that marks attendance on Moodle from short-TTL links, as fast and
-as dependably as possible.
+A fast, trustworthy Go service and native Android client for marking Moodle attendance before short-TTL QR windows expire.
 
-It stores Moodle instances and per-user Moodle credentials (email+password,
-many-to-many) in SQLite, pre-warms authenticated Moodle sessions, and — when
-an attendance link arrives — opens it with the warm session, verifies the
-attendance was **actually recorded**, and if opening alone was not enough it
-alerts the sender and submits the manual attendance form found on the page.
-If the window says it timed out, it says so and stops. Every step is streamed
-to the requester over an SSE keep-alive connection, and the connection is
-closed as soon as the final result (success or give-up) is delivered.
+MoodleMark keeps your university Moodle session authenticated ahead of class with bounded active-session keep-alive, verifies credentials immediately when you connect a Moodle, handles both instant links and manual attendance forms (English & Hebrew), verifies ground-truth confirmation on the returned page, and persists every mark in your attendance history.
 
-Login works on classic Moodle sites (logintoken form) and on sites that
-front the login with an SSO IdP (SAML/SimpleSAMLphp chains): the client
-posts the stored email+password to the IdP's credentials form and follows
-the hidden-field SAML relays back into Moodle — verified against a live
-university Moodle.
+## Key Capabilities (v2)
 
-## Why it is fast
+- **1-step onboarding**: `POST /api/auth/register` returns a bearer token immediately, and `POST /api/moodles` validates and warms your Moodle credentials in a single call.
+- **User-scoped Moodle connections**: Each user's Moodle URLs, custom labels, encrypted credentials (AES-256-GCM), and attendance history are strictly isolated in SQLite.
+- **Bounded active-session keep-alive**: Preparing a session before class keeps it alive with a lightweight `/my/` check every ~4 minutes for up to 90 minutes, then auto-evicts idle sessions and HTTP transports.
+- **Disconnect-resilient SSE marking + persistent history**: `POST /api/attendance/mark` streams real-time progress (`step`) and typed outcomes (`result`) over SSE, while decoupling execution from transient mobile disconnects so the mark still finishes and is recorded in `GET /api/attendance/history`.
+- **SSO & SAML ready**: Supports classic Moodle `logintoken` forms and SAML/SimpleSAMLphp IdP login chains, with clean `mfa_required` detection for 1-step and 2-step OTP/MFA prompts and `password_required` detection for student-password sessions.
+- **SSRF & rate-limit hardened**: Blocks loopback, RFC1918, and link-local Moodle targets at dial time (opt-in `ALLOW_PRIVATE_MOODLES=1` for local dev/e2e), enforces per-IP/per-user token-bucket rate limits, and serves the embedded landing page and cached APK checksums with strict HTTP security headers.
 
-| Trick | Effect |
-|---|---|
-| `POST /api/warm` before the link is sent | the Moodle login is already done; the link open is the first Moodle round trip |
-| Warm session cache with liveness re-checks | no login latency on the critical path |
-| Shared keep-alive transports + periodic TCP pings per Moodle host | no TCP/TLS handshake on the critical path |
-| Pre-fetched anonymous login sessions with CSRF tokens | a cold login costs one round trip instead of two |
-| Single-round-trip verification from the opened page itself | confirmation latency is just the page analysis |
+## API Overview
 
-## API
-
-Auth is email+password only. All protected routes take `Authorization: Bearer
-<token>` (or `?access_token=` for SSE clients that cannot set headers).
+All protected routes require `Authorization: Bearer <token>`. Error responses use `{"error": "<message>", "code": "<typed_code>"}`.
 
 ```
-POST /api/auth/register      {"email","password"}            -> 201
-POST /api/auth/login         {"email","password"}            -> {"token"}
-POST /api/auth/logout                                        -> {"ok"}
-GET  /api/moodles                                            -> list (+ has_credentials)
-POST /api/moodles            {"url","name"}                  -> moodle (url is canonicalized)
-POST /api/moodles/{id}/credentials {"moodle_email","moodle_password"}
-GET  /api/moodles/{id}/credentials                          -> metadata only
-POST /api/warm               {"moodle_url"}                   -> warm session info
-                                                               (omit moodle_url: warms your only registered Moodle;
-                                                                409 + list when several are registered)
-POST /api/attendance/mark    {"link"}                        -> SSE stream
-GET  /healthz
+GET    /healthz                          -> {"status":"ok"}
+GET    /                                 -> Landing page HTML (or JSON overview with ?format=json)
+GET    /moodlemark.apk                   -> Signed Android release APK
+GET    /moodlemark.apk.sha256            -> "<sha256>  MoodleMark.apk"
+GET    /api/apk/info                     -> Cached APK metadata (version, size, sha256)
+
+POST   /api/auth/register                {"email","password"} -> 201 {token, token_type, expires_in, user}
+POST   /api/auth/login                   {"email","password"} -> 200 {token, token_type, expires_in, user}
+POST   /api/auth/logout                  -> 204 (revokes token & clears cached Moodle sessions)
+
+GET    /api/moodles                      -> 200 {moodles: [{id, url, name, moodle_email, session_state, warmed_at, last_error, last_error_code}]}
+POST   /api/moodles                      {"url","name?","moodle_email","moodle_password","skip_verify?"} -> 201/200 Moodle (422 on bad creds/MFA/unreachable)
+PUT    /api/moodles/{id}                 {"name?","moodle_email?","moodle_password?","skip_verify?"} -> 200 Moodle
+DELETE /api/moodles/{id}                 -> 204 (deletes connection & cached session)
+DELETE /api/moodles/{id}/session         -> 204 (drops cached session only)
+
+POST   /api/warm                         {"moodle_id?","moodle_url?"} -> 200 {warmed: [{id, url, name, session_state, warmed_at, reused, duration_ms, error, code}]}
+POST   /api/attendance/mark              {"link","moodle_id?"} -> SSE stream (event: step + event: result)
+GET    /api/attendance/history?limit=20  -> 200 {marks: [{id, moodle_id, moodle_name, link, status, code, method, detail, duration_ms, created_at}]}
 ```
 
-`POST /api/attendance/mark` replies `text/event-stream`:
+### Typed Result Codes (`result.code`)
 
-```
-event: step
-data: {"event":"step","phase":"session","status":"warm","message":"warm session reused (no login round trips)"}
-event: step
-data: {"event":"step","phase":"open","status":"ok","message":"link opened (HTTP 200)","http_status":200,"latency_ms":18}
-event: step
-data: {"event":"step","phase":"verify","status":"ok","message":"attendance recorded confirmation found on the page"}
-event: result
-data: {"status":"confirmed","marked":true,"method":"auto","total_ms":23}
-```
+- `confirmed` — attendance recorded (`method`: `auto` or `form`)
+- `already_marked` — attendance was already recorded (`status`: `confirmed`, `method`: `already`)
+- `window_expired` — attendance window closed/timed out (`status`: `timeout`)
+- `bad_credentials` — Moodle rejected stored credentials
+- `mfa_required` — Moodle/IdP requires an OTP/MFA code
+- `password_required` — attendance session requires an instructor-set student password
+- `moodle_not_configured` — link does not match a connected Moodle
+- `moodle_unreachable` — network error or Moodle timeout
+- `unconfirmed_page` — Moodle returned an unrecognized page (includes a visible-text excerpt)
+- `invalid_link` — invalid or restricted URL
 
-`result.status` is one of:
-
-- `confirmed` — attendance is recorded in Moodle (`method`: `auto` or `manual`)
-- `timeout` — the window says it timed out; the server stops
-- `failed` — could not confirm; `detail` explains why
-
-Keepalive comments (`: keepalive`) are sent every second while longer steps
-run. The connection closes after the `result` event.
-
-## Android client
-
-`android/` holds a native Kotlin app that pairs with the server:
-
-- **Share from any QR scanner**: scanner apps' *share* action sends the
-  scanned link straight to Moodlemark; the app extracts the URL and starts
-  marking immediately.
-- **Foreground service + notifications**: marking runs in a foreground
-  service (it survives the scanner being in front or the phone locking, and
-  finishes inside the link's TTL). Every streamed step updates a live
-  notification, and the final outcome — *Attendance confirmed* / *window
-  timed out* / *not marked* — arrives as a high-priority notification.
-- **Server login vs Moodle registration — two separate things**: the top
-  card logs you into the moodlemark *server* (its own account). Your Moodle
-  sites and their email+password credentials are registered in the *Your
-  Moodles* card, straight from the phone (*Add Moodle / update
-  credentials*).
-- **Warm with selection**: the *Your Moodles* card lists every Moodle you
-  have credentials for as radio buttons. With one Moodle it is selected
-  automatically; with several you pick the one to warm, and the choice is
-  remembered. *Warm selected session* pre-authenticates it before class.
-  You can also paste a link and mark manually.
-
-Build (Android SDK 34, JDK 17+, Gradle wrapper included):
-
-```bash
-cd android
-./gradlew assembleDebug          # app/build/outputs/apk/debug/app-debug.apk
-./gradlew testDebugUnitTest
-```
-
-On the phone: enter the server URL (the machine running moodlemark,
-reachable from the phone, e.g. `http://192.168.1.20:9623`), log in with
-your server account, register your Moodle + its credentials in the *Your
-Moodles* card, warm, and share QR-scanned links to the app.
-
-## Run
+## Run Locally
 
 ```bash
 go build -o moodlemark ./cmd/moodlemark
-./moodlemark -addr :9623           # DB: ./moodlemark.db, key: ./moodlemark.key
+./moodlemark -addr :9623
 ```
 
-Configuration via env: `ADDR`, `DB_PATH`, `KEY_FILE`, `SESSION_FRESHNESS`,
-`MARK_DEADLINE`, `LOGIN_TIMEOUT`, `OPEN_TIMEOUT`, `SUBMIT_TIMEOUT`,
-`PING_INTERVAL`, `TOKEN_TTL` (all durations, e.g. `15s`).
+Environment variables:
 
-### Example session
+| Variable | Default | Purpose |
+|---|---|---|
+| `ADDR` | `:9623` | HTTP listen address |
+| `DB_PATH` | `moodlemark.db` | SQLite database path |
+| `KEY_FILE` | `moodlemark.key` | 32-byte AES-256-GCM master key file |
+| `APK_PATH` | `moodlemark-release.apk` | Android APK served on `/moodlemark.apk` |
+| `PUBLIC_URL` | *(derived from request)* | Canonical public URL for the landing page |
+| `REPO_URL` | `https://github.com/Hillel-Nagid/moodlemark` | Source link shown on the landing page |
+| `APP_VERSION` | `2.0.0` | Version string (also settable via `-ldflags`) |
+| `SESSION_FRESHNESS` | `5m` | Trust window between `/my/` liveness refreshes |
+| `KEEP_ALIVE_WINDOW` | `90m` | Bounded keep-alive duration after warming |
+| `MARK_DEADLINE` | `60s` | Hard cap for one mark request |
+| `LOGIN_TIMEOUT` | `15s` | Budget for Moodle login/verification |
+| `OPEN_TIMEOUT` | `12s` | Budget for opening an attendance link |
+| `SUBMIT_TIMEOUT` | `12s` | Budget for manual attendance form submission |
+| `TOKEN_TTL` | `720h` | API bearer token lifetime |
+| `ALLOW_PRIVATE_MOODLES` | `false` | Allow loopback/RFC1918 Moodle URLs (dev/e2e only) |
+
+## Test
 
 ```bash
-curl -s -XPOST localhost:9623/api/auth/register -d '{"email":"me@example.com","password":"hunter2hunter2"}'
-TOKEN=$(curl -s -XPOST localhost:9623/api/auth/login -d '{"email":"me@example.com","password":"hunter2hunter2"}' | jq -r .token)
-curl -s -XPOST localhost:9623/api/moodles -H "Authorization: Bearer $TOKEN" -d '{"url":"https://moodle.example.com","name":"Uni"}'
-curl -s -XPOST localhost:9623/api/moodles/1/credentials -H "Authorization: Bearer $TOKEN" -d '{"moodle_email":"me@example.com","moodle_password":"secret"}'
-
-# before the attendance link is sent:
-curl -s -XPOST localhost:9623/api/warm -H "Authorization: Bearer $TOKEN" -d '{"moodle_url":"https://moodle.example.com"}'
-
-# when the link arrives:
-curl -N -XPOST localhost:9623/api/attendance/mark -H "Authorization: Bearer $TOKEN" -d '{"link":"https://moodle.example.com/.../att?token=xyz"}'
+go test -race -count=1 ./...
 ```
 
-## Test against a real local Moodle
-
-`dev/moodle/setup.sh` provisions a **real Moodle 4.5** (official sources,
-Apache + mod_php 8.3, MariaDB, stock theme and login flow — no mocks) at
-`http://localhost:9622`, plus a small `local_quickatt` plugin that serves the
-kind of link under test: opening it with a valid session marks the student
-present; `manual` mode renders a status form (like core attendance plugins)
-that must be submitted; links carry a configurable TTL (default 15s) and time
-out with an explicit message. Requires sudo; idempotent.
+To run the real-Moodle 4.5 end-to-end suite:
 
 ```bash
-bash dev/moodle/setup.sh          # provision Moodle + plugin + test users
-bash dev/run-e2e.sh               # unit + integration + real-Moodle e2e suite
+bash dev/moodle/setup.sh
+bash dev/run-e2e.sh
 ```
 
-The e2e suite asserts, per scenario, that the service confirms **and** that
-the real Moodle database actually contains the mark (ground-truth check via
-the plugin CLI), within the 15s TTL:
+## Android Client
 
-- warm session auto-mark (must beat the TTL, must reuse the warm session)
-- cold-session login path (still inside the TTL)
-- manual fallback (sender is warned, form submitted, mark recorded)
-- timed-out window (sender told, no fallback attempted, no marks)
-- re-opening an already-marked link (idempotent confirmation)
-- invalid token / bad credentials (clear failures)
-- concurrent marks through one shared warm session
-
-Moodle admin: `admin` / `Admin-pass-123!`; test students:
-`student1@example.com` / `student2@example.com`, password `Passw0rd!`.
-
-To drive the local Moodle by hand:
+`android/` contains the native Kotlin + Material 3 app with built-in QR scanning (Google Code Scanner, zero camera permission required), Android Share integration, live foreground marking status, Moodle connection management, and recent attendance history:
 
 ```bash
-sudo -u www-data php /var/www/moodle/local/quickatt/cli/create_session.php --ttl=15 --mode=auto
-# prints a link, e.g. http://localhost:9622/local/quickatt/mark.php?token=Ab12...
-sudo -u www-data php /var/www/moodle/local/quickatt/cli/check_marks.php --token=Ab12...
+cd android
+./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```

@@ -1,5 +1,6 @@
 // Command moodlemark is the attendance service: an email+password API over
-// a SQLite store, with warm Moodle sessions and streamed attendance marking.
+// a SQLite store, with user-scoped Moodle connections, bounded session
+// keep-alive, streamed attendance marking, and persistent attendance history.
 package main
 
 import (
@@ -26,6 +27,8 @@ func main() {
 	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "listen address")
 	flag.StringVar(&cfg.DBPath, "db", cfg.DBPath, "sqlite database path")
 	flag.StringVar(&cfg.KeyFile, "key-file", cfg.KeyFile, "master key file for credential encryption")
+	flag.StringVar(&cfg.APKPath, "apk", cfg.APKPath, "path to Android APK file for download")
+	flag.BoolVar(&cfg.AllowPrivateMoodles, "allow-private-moodles", cfg.AllowPrivateMoodles, "allow loopback/private Moodle URLs (dev/e2e only)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -44,22 +47,26 @@ func main() {
 		os.Exit(1)
 	}
 
-	client := moodle.NewClient()
-	mgr := sessions.NewManager(client, cfg.SessionFreshness)
+	client := moodle.NewClientWithConfig(moodle.ClientConfig{
+		AllowPrivate: cfg.AllowPrivateMoodles,
+	})
+	mgr := sessions.NewManager(client, cfg.SessionFreshness, cfg.KeepAliveWindow, cfg.LoginTimeout)
 	svc := att.New(cfg, st, key, mgr, client)
 
-	pingCtx, stopPing := context.WithCancel(context.Background())
-	defer stopPing()
-	go pinger(pingCtx, client, mgr, cfg.PingInterval)
+	bgCtx, stopBG := context.WithCancel(context.Background())
+	defer stopBG()
+	go mgr.StartKeepAlive(bgCtx)
+	go pruneTokensLoop(bgCtx, st)
 
 	api := httpapi.New(cfg, st, key, svc)
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           api,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 	go func() {
-		slog.Info("moodlemark listening", "addr", cfg.Addr)
+		slog.Info("moodlemark listening", "addr", cfg.Addr, "version", cfg.Version)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("server error", "err", err)
 			os.Exit(1)
@@ -70,24 +77,23 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
 	slog.Info("shutting down")
-	stopPing()
+	stopBG()
 	shctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shctx)
 }
 
-// pinger keeps one hot connection per active Moodle host so the critical
-// link-open never pays TCP setup cost.
-func pinger(ctx context.Context, client *moodle.Client, mgr *sessions.Manager, every time.Duration) {
-	t := time.NewTicker(every)
+func pruneTokensLoop(ctx context.Context, st *store.Store) {
+	_, _ = st.PruneExpiredTokens()
+	t := time.NewTicker(1 * time.Hour)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			for _, host := range mgr.Hosts() {
-				_ = client.Ping(ctx, host)
+			if n, err := st.PruneExpiredTokens(); err == nil && n > 0 {
+				slog.Info("pruned expired auth tokens", "count", n)
 			}
 		}
 	}

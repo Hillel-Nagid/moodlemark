@@ -4,56 +4,107 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
-	"moodlemark/internal/auth"
+	"moodlemark/internal/att"
+	"moodlemark/internal/moodle"
 	"moodlemark/internal/store"
 )
 
-func (s *Server) handleAddMoodle(w http.ResponseWriter, r *http.Request, _ *store.User) {
-	var req struct {
-		URL  string `json:"url"`
-		Name string `json:"name"`
+func validateMoodleLogin(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" || len(v) > 254 || strings.ContainsAny(v, "\r\n\t") {
+		return "", errors.New("moodle username or email is required")
 	}
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	m, err := s.store.UpsertMoodle(req.URL, req.Name)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_url", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusCreated, m)
+	return v, nil
 }
 
 func (s *Server) handleListMoodles(w http.ResponseWriter, _ *http.Request, u *store.User) {
-	ms, err := s.store.ListMoodles()
+	ms, err := s.store.ListUserMoodles(u.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", "could not list moodles")
 		return
 	}
-	type item struct {
-		ID             int64  `json:"id"`
-		URL            string `json:"url"`
-		Name           string `json:"name"`
-		HasCredentials bool   `json:"has_credentials"`
+	out := make([]att.MoodleView, 0, len(ms))
+	for i := range ms {
+		out = append(out, s.att.MoodleView(&ms[i]))
 	}
-	out := make([]item, 0, len(ms))
-	for _, m := range ms {
-		_, err := s.store.CredentialFor(m.ID, u.ID)
-		out = append(out, item{ID: m.ID, URL: m.URL, Name: m.Name, HasCredentials: err == nil})
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, map[string]any{"moodles": out})
 }
 
-func (s *Server) moodleFromPath(w http.ResponseWriter, r *http.Request) *store.Moodle {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+func (s *Server) handleAddMoodle(w http.ResponseWriter, r *http.Request, u *store.User) {
+	var req struct {
+		URL            string `json:"url"`
+		Name           string `json:"name"`
+		MoodleEmail    string `json:"moodle_email"`
+		MoodlePassword string `json:"moodle_password"`
+		SkipVerify     bool   `json:"skip_verify"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	norm, err := store.NormalizeURL(req.URL)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_id", "moodle id must be an integer")
+		writeErr(w, http.StatusBadRequest, att.CodeInvalidLink, err.Error())
+		return
+	}
+	if err := s.att.ValidateTargetURL(norm); err != nil {
+		writeErr(w, http.StatusBadRequest, att.CodeInvalidLink, "that Moodle URL points to a restricted local or private address")
+		return
+	}
+	moodleEmail, err := validateMoodleLogin(req.MoodleEmail)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_moodle_email", err.Error())
+		return
+	}
+	if req.MoodlePassword == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_moodle_password", "moodle password must not be empty")
+		return
+	}
+
+	var verifiedSess *moodle.Session
+	if !req.SkipVerify {
+		sess, err := s.att.VerifyCredentials(r.Context(), norm, moodleEmail, req.MoodlePassword)
+		if err != nil {
+			code, msg := att.ClassifyLoginError(err)
+			writeErr(w, http.StatusUnprocessableEntity, code, msg)
+			return
+		}
+		verifiedSess = sess
+	}
+
+	enc, err := store.Encrypt(s.key, []byte(req.MoodlePassword))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "encryption failed")
+		return
+	}
+	m, created, err := s.store.UpsertUserMoodle(u.ID, norm, req.Name, moodleEmail, enc)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "could not save moodle connection")
+		return
+	}
+	if verifiedSess != nil {
+		s.att.PutVerifiedSession(u.ID, m.ID, verifiedSess)
+	} else {
+		s.att.InvalidateSession(u.ID, m.ID)
+	}
+
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, s.att.MoodleView(m))
+}
+
+func (s *Server) userMoodleFromPath(w http.ResponseWriter, r *http.Request, u *store.User) *store.UserMoodle {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "bad_id", "moodle id must be a positive integer")
 		return nil
 	}
-	m, err := s.store.MoodleByID(id)
+	m, err := s.store.UserMoodleByID(u.ID, id)
 	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "not_found", "no moodle with that id")
+		writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
 		return nil
 	}
 	if err != nil {
@@ -63,60 +114,122 @@ func (s *Server) moodleFromPath(w http.ResponseWriter, r *http.Request) *store.M
 	return m
 }
 
-func (s *Server) handlePutCredential(w http.ResponseWriter, r *http.Request, u *store.User) {
-	m := s.moodleFromPath(w, r)
-	if m == nil {
+func (s *Server) handleUpdateMoodle(w http.ResponseWriter, r *http.Request, u *store.User) {
+	existing := s.userMoodleFromPath(w, r, u)
+	if existing == nil {
 		return
 	}
 	var req struct {
-		MoodleEmail    string `json:"moodle_email"`
-		MoodlePassword string `json:"moodle_password"`
+		Name           *string `json:"name"`
+		MoodleEmail    *string `json:"moodle_email"`
+		MoodlePassword *string `json:"moodle_password"`
+		SkipVerify     bool    `json:"skip_verify"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := auth.ValidateEmail(req.MoodleEmail); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_moodle_email", err.Error())
+
+	name := existing.Name
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			name = store.DefaultMoodleName(existing.URL)
+		} else {
+			name = trimmed
+		}
+	}
+
+	email := existing.MoodleEmail
+	credsChanged := false
+	if req.MoodleEmail != nil {
+		v, err := validateMoodleLogin(*req.MoodleEmail)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_moodle_email", err.Error())
+			return
+		}
+		if v != email {
+			email = v
+			credsChanged = true
+		}
+	}
+
+	pwEnc := existing.PasswordEnc
+	var plainPW string
+	if req.MoodlePassword != nil && *req.MoodlePassword != "" {
+		plainPW = *req.MoodlePassword
+		credsChanged = true
+	}
+
+	var verifiedSess *moodle.Session
+	if credsChanged {
+		if plainPW == "" {
+			dec, err := store.Decrypt(s.key, existing.PasswordEnc)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid_moodle_password", "please re-enter your Moodle password")
+				return
+			}
+			plainPW = string(dec)
+		}
+		if !req.SkipVerify {
+			sess, err := s.att.VerifyCredentials(r.Context(), existing.URL, email, plainPW)
+			if err != nil {
+				code, msg := att.ClassifyLoginError(err)
+				writeErr(w, http.StatusUnprocessableEntity, code, msg)
+				return
+			}
+			verifiedSess = sess
+		}
+		enc, err := store.Encrypt(s.key, []byte(plainPW))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", "encryption failed")
+			return
+		}
+		pwEnc = enc
+	}
+
+	updated, err := s.store.UpdateUserMoodle(u.ID, existing.ID, name, email, pwEnc)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
 		return
 	}
-	if req.MoodlePassword == "" {
-		writeErr(w, http.StatusBadRequest, "invalid_moodle_password", "moodle password must not be empty")
-		return
-	}
-	enc, err := store.Encrypt(s.key, []byte(req.MoodlePassword))
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", "encryption failed")
+		writeErr(w, http.StatusInternalServerError, "internal", "could not update moodle")
 		return
 	}
-	if err := s.store.UpsertCredential(m.ID, u.ID, req.MoodleEmail, enc); err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", "could not store credential")
-		return
+
+	if credsChanged {
+		if verifiedSess != nil {
+			s.att.PutVerifiedSession(u.ID, updated.ID, verifiedSess)
+		} else {
+			s.att.InvalidateSession(u.ID, updated.ID)
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"moodle_id":    m.ID,
-		"user_id":      u.ID,
-		"moodle_email": req.MoodleEmail,
-		"stored":       true,
-	})
+
+	writeJSON(w, http.StatusOK, s.att.MoodleView(updated))
 }
 
-func (s *Server) handleGetCredential(w http.ResponseWriter, r *http.Request, u *store.User) {
-	m := s.moodleFromPath(w, r)
+func (s *Server) handleDeleteMoodle(w http.ResponseWriter, r *http.Request, u *store.User) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "bad_id", "moodle id must be a positive integer")
+		return
+	}
+	if err := s.store.DeleteUserMoodle(u.ID, id); errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
+		return
+	} else if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "could not delete moodle")
+		return
+	}
+	s.att.InvalidateSession(u.ID, id)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleRevokeMoodleSession(w http.ResponseWriter, r *http.Request, u *store.User) {
+	m := s.userMoodleFromPath(w, r, u)
 	if m == nil {
 		return
 	}
-	c, err := s.store.CredentialFor(m.ID, u.ID)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "not_found", "no credential stored for this user on that moodle")
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"moodle_id":    c.MoodleID,
-		"moodle_email": c.MoodleEmail,
-		"created_at":   c.CreatedAt,
-	})
+	s.att.InvalidateSession(u.ID, m.ID)
+	w.WriteHeader(http.StatusNoContent)
 }

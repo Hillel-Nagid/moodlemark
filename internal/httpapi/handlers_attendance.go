@@ -4,18 +4,19 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"moodlemark/internal/att"
-	"moodlemark/internal/moodle"
 	"moodlemark/internal/store"
 )
 
-// handleWarm pre-authenticates the stored Moodle session and primes the
-// connection, so the eventual link open is a single round trip. Call it
-// before the attendance link is sent.
+// handleWarm pre-authenticates one or all of the user's Moodle connections.
+// Always returns 200 {"warmed": [...]} or 404 {"error", "code": "moodle_not_configured"}.
 func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.User) {
 	var req struct {
+		MoodleID  int64  `json:"moodle_id"`
 		MoodleURL string `json:"moodle_url"`
 	}
 	if r.ContentLength != 0 {
@@ -23,60 +24,68 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 			return
 		}
 	}
+
 	budget := 2*s.cfg.LoginTimeout + 10*time.Second
 	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 
-	// No Moodle given: warm the only registered Moodle, or tell the client
-	// to pick one when several are registered.
-	if req.MoodleURL == "" {
-		outcomes, urls, err := s.att.WarmDefault(ctx, u)
-		switch {
-		case errors.Is(err, att.ErrChoiceRequired):
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"error": map[string]string{
-					"code":    "moodle_choice_required",
-					"message": "multiple moodles are registered; send moodle_url",
-				},
-				"moodles": urls,
-			})
-		case err != nil:
-			writeErr(w, http.StatusNotFound, "no_moodles", err.Error())
-		default:
-			writeJSON(w, http.StatusOK, map[string]any{"warmed": outcomes, "count": len(outcomes)})
+	if req.MoodleID > 0 {
+		m, err := s.store.UserMoodleByID(u.ID, req.MoodleID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
+			return
 		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
+			return
+		}
+		outcome := s.att.WarmOne(ctx, m)
+		writeJSON(w, http.StatusOK, map[string]any{"warmed": []att.WarmOutcome{outcome}})
 		return
 	}
 
-	info, err := s.att.Warm(ctx, u, req.MoodleURL)
-	if err != nil {
-		switch {
-		case errors.Is(err, moodle.ErrBadCredentials):
-			writeErr(w, http.StatusBadGateway, "moodle_bad_credentials", err.Error())
-		default:
-			if errors.Is(err, store.ErrNotFound) {
-				writeErr(w, http.StatusNotFound, "unknown_moodle", err.Error())
-				return
-			}
-			writeErr(w, http.StatusBadGateway, "moodle_error", err.Error())
+	if strings.TrimSpace(req.MoodleURL) != "" {
+		m, err := s.store.MatchUserMoodle(u.ID, req.MoodleURL)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no connected moodle matches that URL")
+			return
 		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
+			return
+		}
+		outcome := s.att.WarmOne(ctx, m)
+		writeJSON(w, http.StatusOK, map[string]any{"warmed": []att.WarmOutcome{outcome}})
 		return
 	}
-	writeJSON(w, http.StatusOK, info)
+
+	outcomes, err := s.att.WarmAll(ctx, u)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle accounts are connected yet")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "could not list moodles")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"warmed": outcomes})
 }
 
-// handleMark receives an attendance link and streams every step over SSE:
-// session acquisition, link open, verification, manual fallback and the
-// final result, then closes the stream.
+// handleMark receives an attendance link and streams step + result events over
+// SSE. Execution is decoupled from HTTP client cancellation so a momentary
+// mobile network blip never aborts an in-flight mark; the outcome is always
+// persisted in attendance_marks.
 func (s *Server) handleMark(w http.ResponseWriter, r *http.Request, u *store.User) {
 	var req struct {
-		Link string `json:"link"`
+		Link     string `json:"link"`
+		MoodleID int64  `json:"moodle_id"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	req.Link = strings.TrimSpace(req.Link)
 	if !validLink(req.Link) {
-		writeErr(w, http.StatusBadRequest, "bad_link", "link must be an http(s) URL")
+		writeErr(w, http.StatusBadRequest, att.CodeInvalidLink, "link must be an http(s) URL")
 		return
 	}
 
@@ -88,13 +97,27 @@ func (s *Server) handleMark(w http.ResponseWriter, r *http.Request, u *store.Use
 	defer stopHB()
 	go heartbeat(sse, hbCtx.Done())
 
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.MarkDeadline)
+	markCtx, cancel := context.WithTimeout(context.Background(), s.cfg.MarkDeadline)
 	defer cancel()
 
-	res := s.att.Mark(ctx, u, req.Link, func(e att.Event) {
+	res := s.att.Mark(markCtx, u, req.Link, req.MoodleID, func(e att.StepEvent) {
 		_ = sse.send("step", e)
 	})
-	stopHB() // stop the heartbeat before the final event
+	stopHB()
 	_ = sse.send("result", res)
-	// Returning closes the stream; the keep-alive connection stays pooled.
+}
+
+func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, u *store.User) {
+	limit := 20
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	marks, err := s.store.ListAttendanceMarks(u.ID, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "could not load attendance history")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"marks": marks})
 }
