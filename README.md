@@ -100,3 +100,83 @@ bash dev/run-e2e.sh
 cd android
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
+
+## GitHub Actions Deployment
+
+Pushes to `main` (and manual **Actions -> Deploy -> Run workflow** dispatches) run `.github/workflows/deploy.yml`, which vets and tests the Go backend, builds a static Linux binary with version metadata, tests and signs the Android release APK, atomically deploys the Docker runtime stack over SSH, ensures non-root `/var/lib/moodlemark` ownership, and verifies both `/healthz` and the live `/api/apk/info` SHA-256 against the newly built APK.
+
+### 1. One-Time Server Prerequisites
+
+On your Linux production server:
+
+```bash
+# Install Docker Engine + Compose v2 plugin (Ubuntu/Debian example)
+sudo apt-get update && sudo apt-get install -y docker.io docker-compose-v2
+sudo systemctl enable --now docker
+
+# Allow the deploy SSH user to manage Docker without root SSH login
+sudo usermod -aG docker "$USER"
+
+# Create the deploy directory owned by the deploy user
+sudo mkdir -p /opt/moodlemark
+sudo chown "$USER:$USER" /opt/moodlemark
+```
+
+- Point your reverse proxy (Caddy / Nginx / Traefik) to `http://127.0.0.1:9623` (make sure SSE buffering is disabled on `/api/attendance/mark`, e.g. `proxy_buffering off;` in Nginx).
+- If you previously installed the legacy root systemd git-polling timer, disable and remove it so it does not compete with GitHub Actions:
+  ```bash
+  sudo systemctl disable --now moodlemark-autodeploy.timer moodlemark-autodeploy.service
+  sudo rm -f /etc/systemd/system/moodlemark-autodeploy.timer /etc/systemd/system/moodlemark-autodeploy.service /usr/local/bin/moodlemark-autodeploy
+  sudo systemctl daemon-reload
+  ```
+
+### 2. Required GitHub Repository Secrets
+
+Configure these under **Settings -> Secrets and variables -> Actions -> Secrets**:
+
+| Secret | Description |
+|---|---|
+| `DEPLOY_HOST` | Production server hostname or IP address |
+| `DEPLOY_USER` | SSH user on the server (in the `docker` group) |
+| `DEPLOY_SSH_KEY` | Dedicated SSH private key authorized in `~DEPLOY_USER/.ssh/authorized_keys` |
+| `ANDROID_KEYSTORE_BASE64` | Single-line Base64-encoded `.jks` release keystore |
+| `ANDROID_KEYSTORE_PASSWORD` | Release keystore password |
+| `ANDROID_KEY_ALIAS` | Signing key alias inside the keystore (e.g. `moodlemark`) |
+| `ANDROID_KEY_PASSWORD` | Signing key password |
+
+Generate `ANDROID_KEYSTORE_BASE64` without line wraps:
+
+```bash
+# Linux / macOS
+base64 -w 0 /path/to/moodlemark-release.jks 2>/dev/null || base64 /path/to/moodlemark-release.jks | tr -d '\n'
+```
+
+```powershell
+# Windows PowerShell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\path\to\moodlemark-release.jks"))
+```
+
+### 3. Optional GitHub Variables (or Secrets)
+
+Configure under **Settings -> Secrets and variables -> Actions -> Variables** (or Secrets):
+
+| Name | Default | Description |
+|---|---|---|
+| `DEPLOY_ARCH` | `amd64` | Server CPU architecture (`amd64` or `arm64`) |
+| `DEPLOY_PORT` | `22` | Server SSH port |
+| `DEPLOY_PATH` | `/opt/moodlemark` | Remote directory for compose/runtime files and `.env` |
+| `DEPLOY_KNOWN_HOSTS` | *(auto-scanned)* | Pinned `ssh-keyscan` host key line(s) for strict host verification |
+| `DATA_DIR` | `/var/lib/moodlemark` | Persistent host directory for `moodlemark.db` and `moodlemark.key` |
+| `PUBLIC_URL` | *(derived from request)* | Canonical public HTTPS URL written to remote `.env` |
+
+### 4. Manual Local Deploy
+
+The same script supports direct manual deploys without hardcoding any host:
+
+```bash
+DEPLOY_HOST=your.server.example \
+DEPLOY_USER=deploy \
+DEPLOY_ARCH=amd64 \
+SSH_KEY_FILE=~/.ssh/moodlemark_deploy \
+./deploy/deploy.sh
+```

@@ -1,12 +1,22 @@
-# Builds & tests the Go backend and signed Android APK (:app),
-# then deploys the Dockerized service + APK to the production server.
+# Builds, tests, and directly deploys MoodleMark (Go server + signed Android APK)
+# to the production server over SSH on push to main or manual dispatch.
 #
 # Required repository secrets:
-#   - DEPLOY_SSH_KEY:            SSH private key for ubuntu@84.13.75.208
-#   - ANDROID_KEYSTORE_BASE64:   base64-encoded moodlemark-release.jks
-#   - ANDROID_KEYSTORE_PASSWORD: password for moodlemark-release.jks
-#   - ANDROID_KEY_ALIAS:         key alias in moodlemark-release.jks (default: moodlemark)
-#   - ANDROID_KEY_PASSWORD:      key password (defaults to ANDROID_KEYSTORE_PASSWORD)
+#   - DEPLOY_HOST                Production server hostname or IP
+#   - DEPLOY_USER                SSH username (in docker group or passwordless sudo)
+#   - DEPLOY_SSH_KEY             SSH private key for DEPLOY_USER@DEPLOY_HOST
+#   - ANDROID_KEYSTORE_BASE64    Base64-encoded release keystore (.jks)
+#   - ANDROID_KEYSTORE_PASSWORD  Keystore store password
+#   - ANDROID_KEY_ALIAS          Signing key alias inside the keystore
+#   - ANDROID_KEY_PASSWORD       Signing key password
+#
+# Optional repository secrets or variables:
+#   - DEPLOY_PORT                SSH port (default: 22)
+#   - DEPLOY_PATH                Remote deploy directory (default: /opt/moodlemark)
+#   - DEPLOY_KNOWN_HOSTS         Pinned SSH host key(s) for strict host verification
+#   - DEPLOY_ARCH                Target server arch: amd64 or arm64 (default: amd64)
+#   - DATA_DIR                   Remote persistent data directory (default: /var/lib/moodlemark)
+#   - PUBLIC_URL                 Canonical public URL (e.g. https://mark.example.com)
 name: Deploy
 
 on:
@@ -14,58 +24,233 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
 jobs:
   deploy:
+    name: Test, Build & Deploy
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - name: Validate required secrets
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for key in \
+            DEPLOY_HOST \
+            DEPLOY_USER \
+            DEPLOY_SSH_KEY \
+            ANDROID_KEYSTORE_BASE64 \
+            ANDROID_KEYSTORE_PASSWORD \
+            ANDROID_KEY_ALIAS \
+            ANDROID_KEY_PASSWORD; do
+            if [ -z "${!key:-}" ]; then
+              missing+=("$key")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions secret(s): ${missing[*]}"
+            exit 1
+          fi
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.x"
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          distribution: "temurin"
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet and test Go backend
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build Linux server binary
+        id: build_go
+        env:
+          DEPLOY_ARCH: ${{ vars.DEPLOY_ARCH || 'amd64' }}
+        run: |
+          set -euo pipefail
+          case "$DEPLOY_ARCH" in
+            amd64|arm64) ;;
+            *)
+              echo "::error::Invalid DEPLOY_ARCH='${DEPLOY_ARCH}' (expected 'amd64' or 'arm64')"
+              exit 1
+              ;;
+          esac
+
+          APP_VERSION="$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' android/app/build.gradle.kts | head -n 1)"
+          APP_VERSION="${APP_VERSION:-2.0.0}"
+
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH="$DEPLOY_ARCH" \
+            go build -trimpath \
+            -ldflags "-s -w -X moodlemark/internal/config.AppVersion=${APP_VERSION}" \
+            -o dist/moodlemark ./cmd/moodlemark
+
+          ls -lh dist/moodlemark
+          file dist/moodlemark
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "deploy_arch=${DEPLOY_ARCH}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
           java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
 
-      - uses: android-actions/setup-android@v3
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Run Go unit & integration tests
-        run: go test -race ./internal/... -count=1
-
-      - name: Prepare Android release keystore and build signed APK
+      - name: Test and build signed Android release APK
+        id: build_apk
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p dist
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/moodlemark-release.jks
-            export ANDROID_KEYSTORE_PATH=/tmp/moodlemark-release.jks
-            (cd android && ./gradlew :app:testDebugUnitTest :app:assembleRelease)
-            cp android/app/build/outputs/apk/release/app-release.apk dist/moodlemark-release.apk
-            rm -f /tmp/moodlemark-release.jks
-          else
-            echo "Warning: ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD not set; running unit tests only"
-            (cd android && ./gradlew :app:testDebugUnitTest)
-          fi
+          set -euo pipefail
+          umask 077
 
-      - name: Deploy Docker container & signed APK to production server
-        env:
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: 84.13.75.208
-          DEPLOY_USER: ubuntu
-        run: |
-          if [ -z "$DEPLOY_SSH_KEY" ]; then
-            echo "DEPLOY_SSH_KEY secret is not set" >&2
+          KEYSTORE_FILE="${RUNNER_TEMP}/moodlemark-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::Decoded ANDROID_KEYSTORE_BASE64 produced an empty keystore file"
             exit 1
           fi
-          mkdir -p ~/.ssh
+
+          # Write android/keystore.properties with Java .properties escaping for passwords.
+          python3 - "$KEYSTORE_FILE" <<'PY'
+          import os, sys
+          def esc(v: str) -> str:
+              return v.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+          lines = [
+              f"storeFile={esc(sys.argv[1])}",
+              f"storePassword={esc(os.environ['ANDROID_KEYSTORE_PASSWORD'])}",
+              f"keyAlias={esc(os.environ['ANDROID_KEY_ALIAS'])}",
+              f"keyPassword={esc(os.environ['ANDROID_KEY_PASSWORD'])}",
+          ]
+          with open("android/keystore.properties", "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+          chmod 600 android/keystore.properties
+          unset ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+
+          chmod +x android/gradlew
+          (cd android && ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease)
+
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$APK_SRC" ]; then
+            echo "::error::Expected release APK not found at ${APK_SRC}"
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "$APK_SRC" dist/moodlemark-release.apk
+
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs dist/moodlemark-release.apk
+          fi
+
+          APK_SHA256="$(sha256sum dist/moodlemark-release.apk | awk '{print $1}')"
+          if ! [[ "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid APK SHA-256 computed: ${APK_SHA256}"
+            exit 1
+          fi
+
+          ls -lh dist/moodlemark-release.apk
+          echo "APK SHA-256: ${APK_SHA256}"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up Android signing material
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/moodlemark-release.jks" android/keystore.properties
+
+      - name: Deploy to production server over SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || vars.DEPLOY_PORT || '22' }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || vars.DEPLOY_PATH || '/opt/moodlemark' }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS || vars.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_ARCH: ${{ steps.build_go.outputs.deploy_arch }}
+          DATA_DIR: ${{ vars.DATA_DIR || '/var/lib/moodlemark' }}
+          PUBLIC_URL: ${{ vars.PUBLIC_URL || secrets.PUBLIC_URL }}
+          SKIP_BUILD: "1"
+          REQUIRE_APK: "1"
+          BINARY_PATH: dist/moodlemark
+          APK_PATH: dist/moodlemark-release.apk
+          EXPECTED_APK_SHA256: ${{ steps.build_apk.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
           umask 077
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
-          export SSH_KEY_FILE=~/.ssh/deploy_key
+
+          SSH_KEY_FILE="${RUNNER_TEMP}/deploy_key"
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > "$SSH_KEY_FILE"
+          chmod 600 "$SSH_KEY_FILE"
+          export SSH_KEY_FILE
+
+          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
+            KNOWN_HOSTS_FILE="${RUNNER_TEMP}/known_hosts"
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' > "$KNOWN_HOSTS_FILE"
+            chmod 600 "$KNOWN_HOSTS_FILE"
+            export KNOWN_HOSTS_FILE
+          else
+            KNOWN_HOSTS_FILE="${RUNNER_TEMP}/known_hosts"
+            if ssh-keyscan -T 10 -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" > "$KNOWN_HOSTS_FILE" 2>/dev/null && [ -s "$KNOWN_HOSTS_FILE" ]; then
+              chmod 600 "$KNOWN_HOSTS_FILE"
+              export KNOWN_HOSTS_FILE
+            else
+              rm -f "$KNOWN_HOSTS_FILE"
+            fi
+          fi
+
           chmod +x deploy/deploy.sh
-          ./deploy/deploy.sh
+          bash deploy/deploy.sh
+
+      - name: Clean up SSH key material
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/deploy_key" "${RUNNER_TEMP}/known_hosts"
+
+      - name: Write deployment summary
+        if: success()
+        env:
+          APP_VERSION: ${{ steps.build_go.outputs.app_version }}
+          DEPLOY_ARCH: ${{ steps.build_go.outputs.deploy_arch }}
+          APK_SHA256: ${{ steps.build_apk.outputs.apk_sha256 }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || vars.DEPLOY_PATH || '/opt/moodlemark' }}
+        run: |
+          {
+            echo "### MoodleMark Deployed"
+            echo ""
+            echo "- **Version**: \`${APP_VERSION}\`"
+            echo "- **Architecture**: \`linux/${DEPLOY_ARCH}\`"
+            echo "- **Deploy Path**: \`${DEPLOY_PATH}\`"
+            echo "- **APK SHA-256**: \`${APK_SHA256}\`"
+            echo "- **Commit**: \`${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,3 +1,4 @@
+# Minimal non-root production runtime image built from pre-compiled CI/release artifacts.
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -5,20 +6,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd -r moodlemark && useradd -r -g moodlemark -d /var/lib/moodlemark -s /usr/sbin/nologin moodlemark \
-    && mkdir -p /var/lib/moodlemark \
-    && chown -R moodlemark:moodlemark /var/lib/moodlemark
+# Fixed UID/GID ensures persistent /var/lib/moodlemark data keeps stable
+# ownership across image rebuilds and upgrades from v1.
+RUN groupadd -g 10001 moodlemark \
+    && useradd -u 10001 -g 10001 -d /var/lib/moodlemark -s /usr/sbin/nologin -M moodlemark \
+    && mkdir -p /var/lib/moodlemark /usr/local/share/moodlemark \
+    && chown -R 10001:10001 /var/lib/moodlemark
 
 COPY moodlemark /usr/local/bin/moodlemark
 RUN chmod 0755 /usr/local/bin/moodlemark
+
+# Bake signed release APK into the immutable image when present in the deploy
+# directory (read-only to the non-root runtime user).
+COPY Dockerfile* moodlemark-release.apk* /tmp/apk-stage/
+RUN if [ -f /tmp/apk-stage/moodlemark-release.apk ]; then \
+      install -m 0644 /tmp/apk-stage/moodlemark-release.apk /usr/local/share/moodlemark/moodlemark-release.apk; \
+    fi \
+    && rm -rf /tmp/apk-stage
 
 WORKDIR /var/lib/moodlemark
 ENV ADDR=":9623" \
     DB_PATH="/var/lib/moodlemark/moodlemark.db" \
     KEY_FILE="/var/lib/moodlemark/moodlemark.key" \
-    APK_PATH="/var/lib/moodlemark/moodlemark-release.apk"
+    APK_PATH="/usr/local/share/moodlemark/moodlemark-release.apk"
 
-USER moodlemark
+USER 10001:10001
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:9623/healthz || exit 1

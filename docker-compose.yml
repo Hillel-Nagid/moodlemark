@@ -2,19 +2,33 @@ services:
   moodlemark:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: ${DOCKERFILE:-Dockerfile}
     image: moodlemark:latest
     container_name: moodlemark
     restart: unless-stopped
+    init: true
     ports:
-      - "127.0.0.1:9623:9623"
+      - "${BIND_ADDR:-127.0.0.1:9623}:9623"
     volumes:
-      - /var/lib/moodlemark:/var/lib/moodlemark
+      - ${DATA_DIR:-/var/lib/moodlemark}:/var/lib/moodlemark
     environment:
       ADDR: ":9623"
       DB_PATH: "/var/lib/moodlemark/moodlemark.db"
       KEY_FILE: "/var/lib/moodlemark/moodlemark.key"
-      APK_PATH: "/var/lib/moodlemark/moodlemark-release.apk"
+      APK_PATH: "${APK_PATH:-/usr/local/share/moodlemark/moodlemark-release.apk}"
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+      REPO_URL: "${REPO_URL:-}"
+      APP_VERSION: "${APP_VERSION:-}"
+      SESSION_FRESHNESS: "${SESSION_FRESHNESS:-}"
+      KEEP_ALIVE_WINDOW: "${KEEP_ALIVE_WINDOW:-}"
+      MARK_DEADLINE: "${MARK_DEADLINE:-}"
+      LOGIN_TIMEOUT: "${LOGIN_TIMEOUT:-}"
+      OPEN_TIMEOUT: "${OPEN_TIMEOUT:-}"
+      SUBMIT_TIMEOUT: "${SUBMIT_TIMEOUT:-}"
+      TOKEN_TTL: "${TOKEN_TTL:-}"
+      ALLOW_PRIVATE_MOODLES: "${ALLOW_PRIVATE_MOODLES:-}"
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9623/healthz"]
       interval: 15s
