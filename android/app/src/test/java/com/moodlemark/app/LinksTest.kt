@@ -38,4 +38,14 @@ class LinksTest {
         assertNull(Links.firstUrl("just some words"))
         assertNull(Links.firstUrl("ftp://not-http.example.com"))
     }
+
+    @Test
+    fun extractsShareTokensFromDeepLinksAndHttpsUrls() {
+        val tok = "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        assertEquals(tok, Links.extractShareToken("moodlemark://share/$tok"))
+        assertEquals(tok, Links.extractShareToken("Join my Moodle: https://mark.syncer.net/share/$tok."))
+        assertNull(Links.extractShareToken("https://moodle.uni.edu/mod/attendance/attendance.php?qrpass=123"))
+        assertEquals(tok, Links.extractShareTokenOrRaw(tok))
+        assertNull(Links.extractShareTokenOrRaw("short"))
+    }
 }

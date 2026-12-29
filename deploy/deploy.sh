@@ -90,16 +90,18 @@ sha256_file() {
 
 if [ "$SKIP_BUILD" != "1" ]; then
   APP_VERSION="${APP_VERSION:-$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' android/app/build.gradle.kts | head -n 1)}"
-  APP_VERSION="${APP_VERSION:-2.0.0}"
+  APP_VERSION="${APP_VERSION:-2.1.0}"
+  APP_VERSION_CODE="${APP_VERSION_CODE:-$(sed -n 's/.*versionCode *= *\([0-9][0-9]*\).*/\1/p' android/app/build.gradle.kts | head -n 1)}"
+  APP_VERSION_CODE="${APP_VERSION_CODE:-3}"
 
   echo "==> 1. Running Go vet and tests"
   go vet ./...
   go test -race -count=1 ./...
 
-  echo "==> 2. Building linux/${DEPLOY_ARCH} server binary (version ${APP_VERSION})"
+  echo "==> 2. Building linux/${DEPLOY_ARCH} server binary (version ${APP_VERSION}, code ${APP_VERSION_CODE})"
   mkdir -p "$(dirname "$BINARY_PATH")"
   CGO_ENABLED=0 GOOS=linux GOARCH="$DEPLOY_ARCH" \
-    go build -trimpath -ldflags="-s -w -X moodlemark/internal/config.AppVersion=${APP_VERSION}" \
+    go build -trimpath -ldflags="-s -w -X moodlemark/internal/config.AppVersion=${APP_VERSION} -X moodlemark/internal/config.AppVersionCode=${APP_VERSION_CODE}" \
     -o "$BINARY_PATH" ./cmd/moodlemark
 
   if { [ -n "${ANDROID_KEYSTORE_PATH:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; } || [ -f android/keystore.properties ]; then

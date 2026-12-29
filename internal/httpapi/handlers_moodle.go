@@ -21,7 +21,7 @@ func validateMoodleLogin(raw string) (string, error) {
 }
 
 func (s *Server) handleListMoodles(w http.ResponseWriter, r *http.Request, u *store.User) {
-	ms, err := s.store.ListUserMoodles(u.ID)
+	ms, err := s.store.ListAccessibleMoodles(u.ID)
 	if err != nil {
 		slog.Error("list moodles failed", "req_id", requestIDFrom(r.Context()), "user_id", u.ID, "err", err)
 		writeErr(w, http.StatusInternalServerError, "internal", "could not list moodles")
@@ -29,7 +29,7 @@ func (s *Server) handleListMoodles(w http.ResponseWriter, r *http.Request, u *st
 	}
 	out := make([]att.MoodleView, 0, len(ms))
 	for i := range ms {
-		out = append(out, s.att.MoodleView(&ms[i]))
+		out = append(out, s.att.AccessibleMoodleView(&ms[i]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"moodles": out})
 }
@@ -159,13 +159,13 @@ func (s *Server) handleAddMoodle(w http.ResponseWriter, r *http.Request, u *stor
 	writeJSON(w, status, s.att.MoodleView(m))
 }
 
-func (s *Server) userMoodleFromPath(w http.ResponseWriter, r *http.Request, u *store.User) *store.UserMoodle {
+func (s *Server) accessibleMoodleFromPath(w http.ResponseWriter, r *http.Request, u *store.User) *store.AccessibleMoodle {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeErr(w, http.StatusBadRequest, "bad_id", "moodle id must be a positive integer")
 		return nil
 	}
-	m, err := s.store.UserMoodleByID(u.ID, id)
+	am, err := s.store.AccessibleMoodleByID(u.ID, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
 		return nil
@@ -175,15 +175,29 @@ func (s *Server) userMoodleFromPath(w http.ResponseWriter, r *http.Request, u *s
 		writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
 		return nil
 	}
-	return m
+	return am
+}
+
+func (s *Server) ownerMoodleFromPath(w http.ResponseWriter, r *http.Request, u *store.User) *store.UserMoodle {
+	am := s.accessibleMoodleFromPath(w, r, u)
+	if am == nil {
+		return nil
+	}
+	if !am.IsOwner {
+		writeErr(w, http.StatusForbidden, "forbidden", "only the Moodle owner can perform this action")
+		return nil
+	}
+	return &am.Moodle
 }
 
 func (s *Server) handleImportMoodleSession(w http.ResponseWriter, r *http.Request, u *store.User) {
 	reqID := requestIDFrom(r.Context())
-	existing := s.userMoodleFromPath(w, r, u)
-	if existing == nil {
+	am := s.accessibleMoodleFromPath(w, r, u)
+	if am == nil {
 		return
 	}
+	existing := &am.Moodle
+
 	var req struct {
 		Name        *string               `json:"name"`
 		MoodleEmail *string               `json:"moodle_email"`
@@ -215,44 +229,88 @@ func (s *Server) handleImportMoodleSession(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	name := existing.Name
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		name = strings.TrimSpace(*req.Name)
-	}
-	email := existing.MoodleEmail
-	if req.MoodleEmail != nil {
-		email = strings.TrimSpace(*req.MoodleEmail)
+	if am.IsOwner {
+		name := existing.Name
+		if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+			name = strings.TrimSpace(*req.Name)
+		}
+		email := existing.MoodleEmail
+		if req.MoodleEmail != nil {
+			email = strings.TrimSpace(*req.MoodleEmail)
+		}
+		if _, err := s.store.UpdateUserMoodleBrowserSession(existing.UserID, existing.ID, name, email, cookiesEnc); err != nil {
+			slog.Error("import moodle session: store update failed",
+				"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
+			writeErr(w, http.StatusInternalServerError, "internal", "could not save moodle session")
+			return
+		}
+	} else {
+		// Linked recipient refreshing browser cookies on a shared Moodle:
+		// preserve the owner's auth_mode and stored encrypted password intact.
+		if err := s.store.UpdateMoodleCookiesByID(existing.ID, cookiesEnc); err != nil {
+			slog.Error("import shared moodle session: store update failed",
+				"req_id", reqID, "user_id", u.ID, "owner_id", existing.UserID, "moodle_id", existing.ID, "err", err)
+			writeErr(w, http.StatusInternalServerError, "internal", "could not save moodle session")
+			return
+		}
 	}
 
-	updated, err := s.store.UpdateUserMoodleBrowserSession(u.ID, existing.ID, name, email, cookiesEnc)
-	if err != nil {
-		slog.Error("import moodle session: store update failed",
-			"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
-		writeErr(w, http.StatusInternalServerError, "internal", "could not save moodle session")
-		return
-	}
-	s.att.PutVerifiedSession(u.ID, updated.ID, verifiedSess)
+	s.att.PutVerifiedSession(existing.UserID, existing.ID, verifiedSess)
 	cnt, names := verifiedSess.CookieSummary()
 	slog.Info("moodle browser session imported",
-		"req_id", reqID, "user_id", u.ID, "moodle_id", updated.ID,
-		"moodle_url", updated.URL, "cookie_count", cnt, "cookie_names", names)
+		"req_id", reqID, "user_id", u.ID, "owner_id", existing.UserID, "is_owner", am.IsOwner,
+		"moodle_id", existing.ID, "moodle_url", existing.URL, "cookie_count", cnt, "cookie_names", names)
 
-	writeJSON(w, http.StatusOK, s.att.MoodleView(updated))
+	reloaded, err := s.store.AccessibleMoodleByID(u.ID, existing.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "could not reload moodle")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.att.AccessibleMoodleView(reloaded))
 }
 
 func (s *Server) handleUpdateMoodle(w http.ResponseWriter, r *http.Request, u *store.User) {
 	reqID := requestIDFrom(r.Context())
-	existing := s.userMoodleFromPath(w, r, u)
-	if existing == nil {
+	am := s.accessibleMoodleFromPath(w, r, u)
+	if am == nil {
 		return
 	}
+	existing := &am.Moodle
+
 	var req struct {
 		Name           *string `json:"name"`
+		Alias          *string `json:"alias"`
 		MoodleEmail    *string `json:"moodle_email"`
 		MoodlePassword *string `json:"moodle_password"`
+		AutoMark       *bool   `json:"auto_mark"`
 		SkipVerify     bool    `json:"skip_verify"`
 	}
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+
+	// Linked recipient can only update their own local display label (alias) and auto_mark toggle.
+	if !am.IsOwner {
+		if req.MoodleEmail != nil || (req.MoodlePassword != nil && *req.MoodlePassword != "") {
+			writeErr(w, http.StatusForbidden, "forbidden", "only the Moodle owner can edit Moodle credentials")
+			return
+		}
+		aliasPtr := req.Alias
+		if aliasPtr == nil {
+			aliasPtr = req.Name
+		}
+		updated, err := s.store.UpdateSharedMoodlePreferences(u.ID, existing.ID, aliasPtr, req.AutoMark)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
+			return
+		}
+		if err != nil {
+			slog.Error("update shared moodle preferences failed",
+				"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
+			writeErr(w, http.StatusInternalServerError, "internal", "could not update shared moodle")
+			return
+		}
+		writeJSON(w, http.StatusOK, s.att.AccessibleMoodleView(updated))
 		return
 	}
 
@@ -266,24 +324,35 @@ func (s *Server) handleUpdateMoodle(w http.ResponseWriter, r *http.Request, u *s
 		}
 	}
 
-	// Browser-authenticated Moodle with only name/email metadata update (no password supplied).
+	// Browser-authenticated Moodle with only metadata/auto_mark update (no password supplied).
 	if existing.AuthMode == store.AuthModeBrowser && (req.MoodlePassword == nil || *req.MoodlePassword == "") {
 		email := existing.MoodleEmail
 		if req.MoodleEmail != nil {
 			email = strings.TrimSpace(*req.MoodleEmail)
 		}
-		updated, err := s.store.UpdateUserMoodleMetadata(u.ID, existing.ID, name, email)
-		if errors.Is(err, store.ErrNotFound) {
+		if _, err := s.store.UpdateUserMoodleMetadata(u.ID, existing.ID, name, email); errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
 			return
-		}
-		if err != nil {
+		} else if err != nil {
 			slog.Error("update browser moodle metadata failed",
 				"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
 			writeErr(w, http.StatusInternalServerError, "internal", "could not update moodle")
 			return
 		}
-		writeJSON(w, http.StatusOK, s.att.MoodleView(updated))
+		if req.AutoMark != nil {
+			if err := s.store.UpdateOwnerMoodleAutoMark(u.ID, existing.ID, *req.AutoMark); err != nil {
+				slog.Error("update browser moodle auto_mark failed",
+					"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
+				writeErr(w, http.StatusInternalServerError, "internal", "could not update auto_mark")
+				return
+			}
+		}
+		reloaded, err := s.store.AccessibleMoodleByID(u.ID, existing.ID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", "could not reload moodle")
+			return
+		}
+		writeJSON(w, http.StatusOK, s.att.AccessibleMoodleView(reloaded))
 		return
 	}
 
@@ -308,39 +377,65 @@ func (s *Server) handleUpdateMoodle(w http.ResponseWriter, r *http.Request, u *s
 		credsChanged = true
 	}
 
-	var verifiedSess *moodle.Session
-	if credsChanged {
-		if plainPW == "" {
-			dec, err := store.Decrypt(s.key, existing.PasswordEnc)
-			if err != nil {
-				slog.Warn("update moodle: decrypt existing password failed",
-					"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
-				writeErr(w, http.StatusBadRequest, "invalid_moodle_password", "please re-enter your Moodle password")
-				return
-			}
-			plainPW = string(dec)
-		}
-		if !req.SkipVerify {
-			sess, err := s.att.VerifyCredentials(r.Context(), existing.URL, email, plainPW)
-			if err != nil {
-				code, msg := att.ClassifyLoginError(err)
-				slog.Warn("update moodle credential verification failed",
-					"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID,
-					"moodle_url", existing.URL, "code", code, "err", err)
-				writeErr(w, http.StatusUnprocessableEntity, code, msg)
-				return
-			}
-			verifiedSess = sess
-		}
-		enc, err := store.Encrypt(s.key, []byte(plainPW))
-		if err != nil {
-			slog.Error("update moodle: encryption failed",
+	if !credsChanged {
+		// Metadata and/or auto_mark update only on password-mode Moodle: preserve cookies and session!
+		if _, err := s.store.UpdateUserMoodleMetadata(u.ID, existing.ID, name, email); errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
+			return
+		} else if err != nil {
+			slog.Error("update moodle metadata failed",
 				"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
-			writeErr(w, http.StatusInternalServerError, "internal", "encryption failed")
+			writeErr(w, http.StatusInternalServerError, "internal", "could not update moodle")
 			return
 		}
-		pwEnc = enc
+		if req.AutoMark != nil {
+			if err := s.store.UpdateOwnerMoodleAutoMark(u.ID, existing.ID, *req.AutoMark); err != nil {
+				slog.Error("update moodle auto_mark failed",
+					"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
+				writeErr(w, http.StatusInternalServerError, "internal", "could not update auto_mark")
+				return
+			}
+		}
+		reloaded, err := s.store.AccessibleMoodleByID(u.ID, existing.ID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", "could not reload moodle")
+			return
+		}
+		writeJSON(w, http.StatusOK, s.att.AccessibleMoodleView(reloaded))
+		return
 	}
+
+	var verifiedSess *moodle.Session
+	if plainPW == "" {
+		dec, err := store.Decrypt(s.key, existing.PasswordEnc)
+		if err != nil {
+			slog.Warn("update moodle: decrypt existing password failed",
+				"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
+			writeErr(w, http.StatusBadRequest, "invalid_moodle_password", "please re-enter your Moodle password")
+			return
+		}
+		plainPW = string(dec)
+	}
+	if !req.SkipVerify {
+		sess, err := s.att.VerifyCredentials(r.Context(), existing.URL, email, plainPW)
+		if err != nil {
+			code, msg := att.ClassifyLoginError(err)
+			slog.Warn("update moodle credential verification failed",
+				"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID,
+				"moodle_url", existing.URL, "code", code, "err", err)
+			writeErr(w, http.StatusUnprocessableEntity, code, msg)
+			return
+		}
+		verifiedSess = sess
+	}
+	enc, err := store.Encrypt(s.key, []byte(plainPW))
+	if err != nil {
+		slog.Error("update moodle: encryption failed",
+			"req_id", reqID, "user_id", u.ID, "moodle_id", existing.ID, "err", err)
+		writeErr(w, http.StatusInternalServerError, "internal", "encryption failed")
+		return
+	}
+	pwEnc = enc
 
 	updated, err := s.store.UpdateUserMoodle(u.ID, existing.ID, name, email, pwEnc)
 	if errors.Is(err, store.ErrNotFound) {
@@ -353,41 +448,46 @@ func (s *Server) handleUpdateMoodle(w http.ResponseWriter, r *http.Request, u *s
 		writeErr(w, http.StatusInternalServerError, "internal", "could not update moodle")
 		return
 	}
-
-	if credsChanged {
-		if verifiedSess != nil {
-			s.att.PutVerifiedSession(u.ID, updated.ID, verifiedSess)
-			if encC, cerr := s.att.EncryptCookies(verifiedSess.ExportCookies()); cerr == nil && len(encC) > 0 {
-				_ = s.store.UpdateUserMoodleCookies(u.ID, updated.ID, encC)
-			}
-		} else {
-			s.att.InvalidateSession(u.ID, updated.ID)
-		}
+	if req.AutoMark != nil {
+		_ = s.store.UpdateOwnerMoodleAutoMark(u.ID, updated.ID, *req.AutoMark)
 	}
 
-	writeJSON(w, http.StatusOK, s.att.MoodleView(updated))
+	if verifiedSess != nil {
+		s.att.PutVerifiedSession(u.ID, updated.ID, verifiedSess)
+		if encC, cerr := s.att.EncryptCookies(verifiedSess.ExportCookies()); cerr == nil && len(encC) > 0 {
+			_ = s.store.UpdateUserMoodleCookies(u.ID, updated.ID, encC)
+		}
+	} else {
+		s.att.InvalidateSession(u.ID, updated.ID)
+	}
+
+	reloaded, err := s.store.AccessibleMoodleByID(u.ID, updated.ID)
+	if err != nil {
+		writeJSON(w, http.StatusOK, s.att.MoodleView(updated))
+		return
+	}
+	writeJSON(w, http.StatusOK, s.att.AccessibleMoodleView(reloaded))
 }
 
 func (s *Server) handleDeleteMoodle(w http.ResponseWriter, r *http.Request, u *store.User) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		writeErr(w, http.StatusBadRequest, "bad_id", "moodle id must be a positive integer")
+	m := s.ownerMoodleFromPath(w, r, u)
+	if m == nil {
 		return
 	}
-	if err := s.store.DeleteUserMoodle(u.ID, id); errors.Is(err, store.ErrNotFound) {
+	if err := s.store.DeleteUserMoodle(u.ID, m.ID); errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
 		return
 	} else if err != nil {
-		slog.Error("delete moodle failed", "req_id", requestIDFrom(r.Context()), "user_id", u.ID, "moodle_id", id, "err", err)
+		slog.Error("delete moodle failed", "req_id", requestIDFrom(r.Context()), "user_id", u.ID, "moodle_id", m.ID, "err", err)
 		writeErr(w, http.StatusInternalServerError, "internal", "could not delete moodle")
 		return
 	}
-	s.att.InvalidateSession(u.ID, id)
+	s.att.InvalidateSession(u.ID, m.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleRevokeMoodleSession(w http.ResponseWriter, r *http.Request, u *store.User) {
-	m := s.userMoodleFromPath(w, r, u)
+	m := s.ownerMoodleFromPath(w, r, u)
 	if m == nil {
 		return
 	}

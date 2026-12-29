@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Foreground service that streams POST /api/attendance/mark over SSE so
  * marking completes reliably even if the phone locks or another app is open.
- * Updates both the notification shade and [MarkStateRepository] in real time.
+ * Supports both single-account and parallel multi-account marking updates.
  */
 class MarkService : Service() {
 
@@ -108,6 +108,7 @@ class MarkService : Service() {
         }
 
         var finalResult: MarkResult? = null
+        var completedAccounts = 0
         try {
             Api.markStream(server, token, link, moodleId) { event ->
                 when (event.name) {
@@ -118,7 +119,27 @@ class MarkService : Service() {
                             null
                         }
                         if (step != null) {
-                            val label = MarkAlerts.humanStep(step.step, step.detail)
+                            val baseLabel = MarkAlerts.humanStep(step.step, step.detail)
+                            val label = if (step.moodleName.isNotBlank()) {
+                                "${step.moodleName}: $baseLabel"
+                            } else {
+                                baseLabel
+                            }
+                            MarkStateRepository.setMarking(link, label)
+                            updateProgress(label)
+                        }
+                    }
+                    "account_result" -> {
+                        val ar = try {
+                            ApiParsers.parseMarkResult(event.data)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (ar != null) {
+                            completedAccounts++
+                            val name = ar.moodleName.ifBlank { "Account $completedAccounts" }
+                            val status = MarkAlerts.shortHistoryTitle(ar)
+                            val label = "$name: $status"
                             MarkStateRepository.setMarking(link, label)
                             updateProgress(label)
                         }

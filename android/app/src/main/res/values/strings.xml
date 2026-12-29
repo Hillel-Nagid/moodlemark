@@ -134,4 +134,62 @@
     <string name="server_url_hint">https://mark.syncer.net</string>
     <string name="action_save">Save</string>
     <string name="action_reset_default">Reset to default</string>
+
+    <!-- In-app mobile updates -->
+    <string name="settings_updates_row">App updates</string>
+    <string name="settings_updates_check">Tap to check for updates</string>
+    <string name="settings_updates_available">Update available · v%1$s</string>
+    <string name="settings_updates_up_to_date">Up to date (v%1$s)</string>
+    <string name="update_banner_title">MoodleMark v%1$s is available</string>
+    <string name="update_banner_body">Tap to download and install the latest update directly.</string>
+    <string name="update_dialog_title">Update available</string>
+    <string name="update_dialog_mandatory_title">Update required</string>
+    <string name="update_dialog_default_notes">A newer version of MoodleMark is available on your server.</string>
+    <string name="update_dialog_mandatory_notes">This version of MoodleMark is no longer supported by your server. Please update to continue.</string>
+    <string name="action_update_now">Update now</string>
+    <string name="action_later">Later</string>
+    <string name="update_downloading">Downloading update… %1$d%% (%2$s)</string>
+    <string name="update_downloading_indeterminate">Downloading update… %1$s</string>
+    <string name="update_verifying">Verifying APK integrity…</string>
+    <string name="update_permission_needed">Allow MoodleMark to install apps in Settings, then return here to finish updating.</string>
+    <string name="action_open_settings">Open Settings</string>
+    <string name="update_up_to_date_toast">You are on the latest version (v%1$s).</string>
+
+    <!-- Moodle account sharing -->
+    <string name="badge_shared">Shared</string>
+    <string name="badge_shared_count">Shared · %1$d</string>
+    <string name="shared_by_subtitle">Shared by %1$s · %2$s</string>
+    <string name="action_share">Share</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_leave">Leave</string>
+    <string name="auto_mark_label">Auto-mark</string>
+    <string name="action_join_shared">Join link</string>
+    <string name="action_join_shared_onboarding">Have a share link? Join a shared Moodle</string>
+    <string name="share_sheet_title">Share %1$s</string>
+    <string name="share_sheet_subtitle">Generate a single-use link (valid 24 hours). Linked accounts can mark attendance, view shared history, and refresh Moodle login on their device.</string>
+    <string name="share_qr_eyebrow">Single-use share QR</string>
+    <string name="action_create_share_link">Create share link</string>
+    <string name="action_copy_link">Copy link</string>
+    <string name="action_share_link">Share…</string>
+    <string name="share_linked_accounts_title">Linked accounts</string>
+    <string name="share_linked_empty">Not shared with anyone yet.</string>
+    <string name="share_pending_invites_title">Pending invite links</string>
+    <string name="action_revoke">Revoke</string>
+    <string name="share_link_copied">Share link copied to clipboard.</string>
+    <string name="share_invite_revoked">Invite link revoked.</string>
+    <string name="share_access_revoked">Access revoked for %1$s.</string>
+    <string name="join_share_title">Join shared Moodle</string>
+    <string name="join_share_subtitle">Paste a MoodleMark share link or invite code, or scan a friend\'s share QR.</string>
+    <string name="join_share_link_hint">Share link or invite code</string>
+    <string name="join_share_alias_hint">Custom display label (optional, e.g. Alice\'s Moodle)</string>
+    <string name="action_scan_share_qr">Scan share QR</string>
+    <string name="action_join_moodle">Join Moodle</string>
+    <string name="error_invalid_share_code">Enter a valid MoodleMark share link or invite code.</string>
+    <string name="confirm_leave_title">Leave %1$s?</string>
+    <string name="confirm_leave_body">This unlinks the shared Moodle from your account and hides its attendance history on your device.</string>
+    <string name="moodle_left">Left shared Moodle.</string>
+    <string name="rename_shared_title">Rename %1$s</string>
+    <string name="rename_shared_hint">Local display label</string>
+    <string name="history_triggered_by">by %1$s</string>
+    <string name="share_invite_saved_sign_in">Sign in to accept the shared Moodle invite.</string>
 </resources>
