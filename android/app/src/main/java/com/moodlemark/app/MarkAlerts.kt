@@ -21,6 +21,9 @@ object MarkAlerts {
     }
 
     fun fromResult(result: MarkResult): Alert {
+        if (result.results.size > 1) {
+            return fromMultiResult(result)
+        }
         val code = result.code.ifBlank {
             when {
                 result.status == "confirmed" && result.method == "already" -> "already_marked"
@@ -104,6 +107,13 @@ object MarkAlerts {
                 action = RecoveryAction.ADD_MOODLE,
             )
 
+            "auto_mark_disabled" -> Alert(
+                tone = Tone.WARNING,
+                title = "Auto-mark is turned off",
+                subtitle = "Enable Auto-mark for at least one matching Moodle in Manage Moodles.",
+                action = RecoveryAction.NONE,
+            )
+
             "moodle_unreachable" -> Alert(
                 tone = Tone.ERROR,
                 title = "Couldn't reach Moodle",
@@ -134,6 +144,54 @@ object MarkAlerts {
                 title = "Attendance not marked",
                 subtitle = result.detail.ifBlank { "Could not confirm attendance. Please try again." },
                 action = RecoveryAction.SCAN_AGAIN,
+            )
+        }
+    }
+
+    private fun fromMultiResult(agg: MarkResult): Alert {
+        val subs = agg.results
+        val total = subs.size
+        val confirmed = subs.filter { it.status == "confirmed" }
+        val failed = subs.filter { it.status != "confirmed" }
+        val dur = TimeFormat.formatDuration(agg.durationMs)
+        val inDur = if (dur.isNotBlank()) " in $dur" else ""
+
+        if (confirmed.size == total) {
+            val names = confirmed.map { it.moodleName.ifBlank { "Moodle #${it.moodleId}" } }
+            return Alert(
+                tone = Tone.SUCCESS,
+                title = "Marked $total/$total accounts",
+                subtitle = "${names.joinToString(", ")}$inDur",
+            )
+        }
+
+        val failedSummary = failed.joinToString(" · ") { r ->
+            val label = r.moodleName.ifBlank { "Moodle #${r.moodleId}" }
+            "$label: ${shortHistoryTitle(r)}"
+        }
+        val needsBrowser = failed.any {
+            it.code == "browser_signin_required" || it.code == "captcha_required" || it.code == "mfa_required"
+        }
+        val recovery = when {
+            needsBrowser -> RecoveryAction.BROWSER_SIGN_IN
+            failed.all { it.code == "window_expired" } -> RecoveryAction.SCAN_AGAIN
+            else -> RecoveryAction.SCAN_AGAIN
+        }
+
+        return if (confirmed.isNotEmpty()) {
+            Alert(
+                tone = Tone.WARNING,
+                title = "Marked ${confirmed.size}/$total accounts",
+                subtitle = failedSummary,
+                action = recovery,
+            )
+        } else {
+            val tone = if (failed.all { it.status == "timeout" }) Tone.WARNING else Tone.ERROR
+            Alert(
+                tone = tone,
+                title = "0/$total accounts marked",
+                subtitle = failedSummary.ifBlank { agg.detail },
+                action = recovery,
             )
         }
     }
@@ -169,6 +227,12 @@ object MarkAlerts {
             subtitle = message.ifBlank { "Connect this Moodle site first." },
             action = RecoveryAction.ADD_MOODLE,
         )
+        "auto_mark_disabled" -> Alert(
+            tone = Tone.WARNING,
+            title = "Auto-mark is turned off",
+            subtitle = message.ifBlank { "Enable Auto-mark for at least one matching Moodle." },
+            action = RecoveryAction.NONE,
+        )
         "invalid_link" -> Alert(
             tone = Tone.WARNING,
             title = "Invalid attendance link",
@@ -196,6 +260,7 @@ object MarkAlerts {
     fun shortHistoryTitle(result: MarkResult): String = when (result.code) {
         "confirmed" -> "Attendance confirmed"
         "already_marked" -> "Already marked"
+        "partial_confirmed" -> "Partially marked"
         "window_expired" -> "QR code expired"
         "bad_credentials" -> "Sign-in failed"
         "mfa_required" -> "Verification required"
@@ -203,6 +268,7 @@ object MarkAlerts {
         "browser_signin_required" -> "Session expired"
         "password_required" -> "Password required"
         "moodle_not_configured" -> "Moodle not connected"
+        "auto_mark_disabled" -> "Auto-mark off"
         "moodle_unreachable" -> "Moodle unreachable"
         "invalid_link" -> "Invalid link"
         "unconfirmed_page" -> "Unconfirmed"

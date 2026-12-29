@@ -106,6 +106,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, u *store.U
 	if token := extractBearerToken(r); token != "" {
 		_ = s.store.DeleteToken(auth.HashToken(token))
 	}
-	s.att.InvalidateUser(u.ID)
+	s.att.InvalidateUnsharedUser(u.ID)
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -9,6 +9,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 
 class ApiException(
@@ -37,6 +38,12 @@ object Api {
             .build()
     }
 
+    private val downloadClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+    }
+
     fun normalizeUrl(raw: String): String {
         val trimmed = raw.trim().trimEnd('/')
         if (trimmed.isEmpty()) return ""
@@ -46,6 +53,38 @@ object Api {
     fun isValidHttpUrl(raw: String): Boolean {
         val u = normalizeUrl(raw)
         return (u.startsWith("https://") || u.startsWith("http://")) && u.length > 10 && !u.contains(" ")
+    }
+
+    /** Fetches APK release version & update policy metadata from the server. */
+    fun getApkInfo(serverUrl: String): ApkUpdateInfo {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/apk/info")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not check for updates")
+            }
+            return ApiParsers.parseApkInfo(text)
+        }
+    }
+
+    /** Streams a binary file download (e.g. APK) to [onBody]. */
+    fun downloadStream(url: String, onBody: (InputStream, Long) -> Unit) {
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .build()
+        downloadClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Download failed (HTTP ${resp.code})")
+            }
+            val body = resp.body ?: throw IOException("Empty download response")
+            body.byteStream().use { stream ->
+                onBody(stream, body.contentLength())
+            }
+        }
     }
 
     /** 1-step registration returning a ready bearer session. */
@@ -160,7 +199,7 @@ object Api {
         }
     }
 
-    /** Uploads refreshed browser cookies for an existing Moodle connection. */
+    /** Uploads refreshed browser cookies for an existing (owned or shared) Moodle connection. */
     fun importMoodleSession(
         serverUrl: String,
         token: String,
@@ -204,14 +243,18 @@ object Api {
         serverUrl: String,
         token: String,
         moodleId: Long,
-        name: String?,
-        moodleEmail: String?,
-        moodlePassword: String?,
+        name: String? = null,
+        moodleEmail: String? = null,
+        moodlePassword: String? = null,
+        alias: String? = null,
+        autoMark: Boolean? = null,
     ): MoodleConnection {
         val body = JSONObject().apply {
-            if (!name.isNullOrBlank()) put("name", name.trim())
+            if (name != null) put("name", name.trim())
+            if (alias != null) put("alias", alias.trim())
             if (!moodleEmail.isNullOrBlank()) put("moodle_email", moodleEmail.trim())
             if (!moodlePassword.isNullOrBlank()) put("moodle_password", moodlePassword)
+            if (autoMark != null) put("auto_mark", autoMark)
         }
         val req = Request.Builder()
             .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId")
@@ -255,6 +298,104 @@ object Api {
         }
     }
 
+    // ==================== ACCOUNT SHARING ====================
+
+    fun listMoodleShares(serverUrl: String, token: String, moodleId: Long): MoodleSharesState {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId/shares")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not load sharing details")
+            }
+            return ApiParsers.parseMoodleShares(text)
+        }
+    }
+
+    fun createShareInvite(serverUrl: String, token: String, moodleId: Long): CreatedShareInvite {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId/shares/invites")
+            .header("Authorization", "Bearer $token")
+            .post(EMPTY_JSON)
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not create sharing link")
+            }
+            return ApiParsers.parseCreatedShareInvite(text)
+        }
+    }
+
+    fun revokeShareInvite(serverUrl: String, token: String, moodleId: Long, inviteId: Long) {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId/shares/invites/$inviteId")
+            .header("Authorization", "Bearer $token")
+            .delete()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val text = resp.body?.string() ?: ""
+                throw apiError(resp.code, text, "Could not revoke invite")
+            }
+        }
+    }
+
+    fun revokeMoodleShare(serverUrl: String, token: String, moodleId: Long, recipientUserId: Long) {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId/shares/$recipientUserId")
+            .header("Authorization", "Bearer $token")
+            .delete()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val text = resp.body?.string() ?: ""
+                throw apiError(resp.code, text, "Could not remove access")
+            }
+        }
+    }
+
+    fun leaveMoodleShare(serverUrl: String, token: String, moodleId: Long) {
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/moodles/$moodleId/leave")
+            .header("Authorization", "Bearer $token")
+            .delete()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val text = resp.body?.string() ?: ""
+                throw apiError(resp.code, text, "Could not leave shared Moodle")
+            }
+        }
+    }
+
+    fun acceptShareInvite(
+        serverUrl: String,
+        token: String,
+        inviteToken: String,
+        alias: String? = null,
+    ): MoodleConnection {
+        val body = JSONObject().apply {
+            put("token", inviteToken.trim())
+            if (!alias.isNullOrBlank()) put("alias", alias.trim())
+        }
+        val req = Request.Builder()
+            .url("${normalizeUrl(serverUrl)}/api/shares/accept")
+            .header("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody(JSON))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw apiError(resp.code, text, "Could not join shared Moodle")
+            }
+            return ApiParsers.parseMoodle(JSONObject(text))
+        }
+    }
+
     /** Prepares (warms) one Moodle by id or all Moodles when [moodleId] is null. */
     fun warm(serverUrl: String, token: String, moodleId: Long? = null): List<WarmItem> {
         val body = JSONObject().apply {
@@ -289,7 +430,7 @@ object Api {
         }
     }
 
-    /** Streams attendance marking steps and final result over SSE. */
+    /** Streams attendance marking steps, account_result events, and final result over SSE. */
     fun markStream(
         serverUrl: String,
         token: String,

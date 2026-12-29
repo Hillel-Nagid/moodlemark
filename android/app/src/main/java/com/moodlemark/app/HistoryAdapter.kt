@@ -49,6 +49,9 @@ class HistoryAdapter : RecyclerView.Adapter<HistoryAdapter.Holder>() {
 
             val parts = buildList {
                 if (item.moodleName.isNotBlank()) add(item.moodleName)
+                if (!item.triggeredBySelf && item.triggeredByEmail.isNotBlank()) {
+                    add(ctx.getString(R.string.history_triggered_by, item.triggeredByEmail))
+                }
                 val dur = TimeFormat.formatDuration(item.durationMs)
                 if (alert.isSuccess && dur.isNotBlank()) {
                     add(dur)

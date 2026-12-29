@@ -13,8 +13,8 @@ import (
 	"moodlemark/internal/store"
 )
 
-// handleWarm pre-authenticates one or all of the user's Moodle connections.
-// Always returns 200 {"warmed": [...]} or 404 {"error", "code": "moodle_not_configured"}.
+// handleWarm pre-authenticates one or all of the user's accessible (owned + shared)
+// Moodle connections. Always returns 200 {"warmed": [...]} or 404 moodle_not_configured.
 func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.User) {
 	reqID := requestIDFrom(r.Context())
 	var req struct {
@@ -32,7 +32,7 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 	defer cancel()
 
 	if req.MoodleID > 0 {
-		m, err := s.store.UserMoodleByID(u.ID, req.MoodleID)
+		am, err := s.store.AccessibleMoodleByID(u.ID, req.MoodleID)
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no moodle found with that id")
 			return
@@ -42,13 +42,13 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
 			return
 		}
-		outcome := s.att.WarmOne(ctx, m)
+		outcome := s.att.WarmAccessible(ctx, am)
 		writeJSON(w, http.StatusOK, map[string]any{"warmed": []att.WarmOutcome{outcome}})
 		return
 	}
 
 	if strings.TrimSpace(req.MoodleURL) != "" {
-		m, err := s.store.MatchUserMoodle(u.ID, req.MoodleURL)
+		matched, err := s.store.MatchAccessibleMoodles(u.ID, req.MoodleURL)
 		if errors.Is(err, store.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, att.CodeMoodleNotConfigured, "no connected moodle matches that URL")
 			return
@@ -58,8 +58,11 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 			writeErr(w, http.StatusInternalServerError, "internal", "lookup failed")
 			return
 		}
-		outcome := s.att.WarmOne(ctx, m)
-		writeJSON(w, http.StatusOK, map[string]any{"warmed": []att.WarmOutcome{outcome}})
+		outcomes := make([]att.WarmOutcome, 0, len(matched))
+		for i := range matched {
+			outcomes = append(outcomes, s.att.WarmAccessible(ctx, &matched[i]))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"warmed": outcomes})
 		return
 	}
 
@@ -76,10 +79,10 @@ func (s *Server) handleWarm(w http.ResponseWriter, r *http.Request, u *store.Use
 	writeJSON(w, http.StatusOK, map[string]any{"warmed": outcomes})
 }
 
-// handleMark receives an attendance link and streams step + result events over
-// SSE. Execution is decoupled from HTTP client cancellation so a momentary
-// mobile network blip never aborts an in-flight mark; the outcome is always
-// persisted in attendance_marks.
+// handleMark receives an attendance link and streams step, account_result (for
+// multi-account marks), and final result events over SSE. Execution is decoupled
+// from HTTP client cancellation so a momentary mobile network blip never aborts
+// an in-flight mark; every outcome is persisted in attendance_marks.
 func (s *Server) handleMark(w http.ResponseWriter, r *http.Request, u *store.User) {
 	reqID := requestIDFrom(r.Context())
 	var req struct {
@@ -107,11 +110,22 @@ func (s *Server) handleMark(w http.ResponseWriter, r *http.Request, u *store.Use
 	markCtx, cancel := context.WithTimeout(context.Background(), s.cfg.MarkDeadline)
 	defer cancel()
 
-	res := s.att.Mark(markCtx, u, req.Link, req.MoodleID, func(e att.StepEvent) {
-		if err := sse.send("step", e); err != nil {
-			slog.Warn("sse step write failed", "req_id", reqID, "user_id", u.ID, "step", e.Step, "err", err)
-		}
-	})
+	res := s.att.MarkWithCallbacks(
+		markCtx,
+		u,
+		req.Link,
+		req.MoodleID,
+		func(e att.StepEvent) {
+			if err := sse.send("step", e); err != nil {
+				slog.Warn("sse step write failed", "req_id", reqID, "user_id", u.ID, "step", e.Step, "err", err)
+			}
+		},
+		func(acctRes att.Result) {
+			if err := sse.send("account_result", acctRes); err != nil {
+				slog.Warn("sse account_result write failed", "req_id", reqID, "user_id", u.ID, "moodle_id", acctRes.MoodleID, "err", err)
+			}
+		},
+	)
 	stopHB()
 	if err := sse.send("result", res); err != nil {
 		slog.Warn("sse result write failed", "req_id", reqID, "user_id", u.ID, "code", res.Code, "err", err)

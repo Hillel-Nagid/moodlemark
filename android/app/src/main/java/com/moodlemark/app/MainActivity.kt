@@ -1,17 +1,23 @@
 package com.moodlemark.app
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -22,27 +28,35 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.moodlemark.app.databinding.ActivityMainBinding
+import com.moodlemark.app.databinding.DialogAppUpdateBinding
+import com.moodlemark.app.databinding.SheetAcceptShareBinding
 import com.moodlemark.app.databinding.SheetManageMoodlesBinding
 import com.moodlemark.app.databinding.SheetMoodleFormBinding
 import com.moodlemark.app.databinding.SheetPasteLinkBinding
 import com.moodlemark.app.databinding.SheetServerUrlBinding
 import com.moodlemark.app.databinding.SheetSettingsBinding
+import com.moodlemark.app.databinding.SheetShareMoodleBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * Single-activity MoodleMark v2 client:
  * - Welcome / Sign-In (with hidden Server URL sheet)
- * - First-Time Moodle Setup (when 0 Moodles connected)
+ * - First-Time Moodle Setup (connect own Moodle or join a shared link)
  * - Daily Home Workspace (Scan QR, Paste link, Live confirmation banner,
  *   Active Moodle readiness strip, Recent Activity history)
+ * - Server-controlled in-app APK updates & Moodle account sharing
  */
 class MainActivity : AppCompatActivity() {
 
@@ -54,7 +68,14 @@ class MainActivity : AppCompatActivity() {
     private var moodles: List<MoodleConnection> = emptyList()
     private var moodlesLoadedOnce = false
     private var lastFinishedMarkKey: String? = null
+    private var lastFailedBrowserMoodleId: Long? = null
     private var activeMoodleFormDialog: BottomSheetDialog? = null
+
+    // In-app update state (in-memory per launch so optional updates re-prompt on every new launch).
+    private var latestUpdateInfo: ApkUpdateInfo? = null
+    private var updatePromptShownThisLaunch = false
+    private var activeUpdateDialog: AlertDialog? = null
+    private var pendingInstallApkFile: File? = null
 
     private val browserLoginLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -82,6 +103,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    private val unknownSourcesLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val apk = pendingInstallApkFile ?: return@registerForActivityResult
+            if (AppUpdater.canRequestPackageInstalls(this) && apk.isFile) {
+                pendingInstallApkFile = null
+                launchApkInstaller(apk)
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -96,6 +126,11 @@ class MainActivity : AppCompatActivity() {
         observeMarkState()
 
         renderTopLevelScreen()
+        lifecycleScope.launch(Dispatchers.IO) {
+            AppUpdater.cleanupOldUpdates(this@MainActivity, BuildConfig.VERSION_CODE)
+        }
+        checkForAppUpdate(manual = false)
+
         if (Prefs.isSignedIn(this)) {
             refreshAllData()
         }
@@ -105,6 +140,15 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateNotificationBanner()
+        val pendingInfo = latestUpdateInfo
+        if (pendingInfo != null &&
+            AppUpdater.evaluate(pendingInfo, BuildConfig.VERSION_CODE) is AppUpdater.Decision.MandatoryUpdate &&
+            activeUpdateDialog?.isShowing != true
+        ) {
+            showAppUpdateDialog(pendingInfo, mandatory = true)
+        } else if (!updatePromptShownThisLaunch) {
+            checkForAppUpdate(manual = false)
+        }
         if (Prefs.isSignedIn(this)) {
             refreshAllData()
         }
@@ -121,6 +165,193 @@ class MainActivity : AppCompatActivity() {
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
             view.setPadding(sys.left, sys.top, sys.right, sys.bottom)
             insets
+        }
+    }
+
+    // ==================== IN-APP MOBILE UPDATES ====================
+
+    private fun checkForAppUpdate(manual: Boolean) {
+        val server = Prefs.serverUrl(this)
+        lifecycleScope.launch {
+            try {
+                val info = withContext(Dispatchers.IO) { Api.getApkInfo(server) }
+                when (val decision = AppUpdater.evaluate(info, BuildConfig.VERSION_CODE)) {
+                    is AppUpdater.Decision.MandatoryUpdate -> {
+                        latestUpdateInfo = decision.info
+                        updatePromptShownThisLaunch = true
+                        renderUpdateBanner()
+                        if (activeUpdateDialog?.isShowing != true) {
+                            showAppUpdateDialog(decision.info, mandatory = true)
+                        }
+                    }
+                    is AppUpdater.Decision.OptionalUpdate -> {
+                        latestUpdateInfo = decision.info
+                        renderUpdateBanner()
+                        if ((manual || !updatePromptShownThisLaunch) && activeUpdateDialog?.isShowing != true) {
+                            updatePromptShownThisLaunch = true
+                            showAppUpdateDialog(decision.info, mandatory = false)
+                        }
+                    }
+                    AppUpdater.Decision.UpToDate -> {
+                        latestUpdateInfo = null
+                        renderUpdateBanner()
+                        if (manual) {
+                            showSnack(getString(R.string.update_up_to_date_toast, BuildConfig.VERSION_NAME))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (manual) {
+                    showSnack(e.message ?: "Could not check for updates.")
+                }
+            }
+        }
+    }
+
+    private fun renderUpdateBanner() {
+        val info = latestUpdateInfo
+        if (info != null && AppUpdater.evaluate(info, BuildConfig.VERSION_CODE) !is AppUpdater.Decision.UpToDate) {
+            binding.updateBannerCard.visibility = View.VISIBLE
+            binding.updateBannerTitle.text = getString(R.string.update_banner_title, info.versionName.ifBlank { "#${info.versionCode}" })
+            binding.updateBannerSubtitle.text = info.releaseNotes.ifBlank { getString(R.string.update_banner_body) }
+        } else {
+            binding.updateBannerCard.visibility = View.GONE
+        }
+    }
+
+    private fun showAppUpdateDialog(info: ApkUpdateInfo, mandatory: Boolean) {
+        activeUpdateDialog?.dismiss()
+        val ub = DialogAppUpdateBinding.inflate(layoutInflater)
+
+        val versionLabel = buildString {
+            append("v${info.versionName.ifBlank { info.versionCode.toString() }}")
+            if (info.sizeHuman.isNotBlank()) {
+                append(" · ")
+                append(info.sizeHuman)
+            }
+        }
+        ub.updateVersionMeta.text = versionLabel
+        ub.updateNotesText.text = info.releaseNotes.ifBlank {
+            getString(
+                if (mandatory) R.string.update_dialog_mandatory_notes
+                else R.string.update_dialog_default_notes
+            )
+        }
+
+        val builder = MaterialAlertDialogBuilder(this)
+            .setTitle(
+                if (mandatory) R.string.update_dialog_mandatory_title
+                else R.string.update_dialog_title
+            )
+            .setView(ub.root)
+            .setCancelable(!mandatory)
+            .setPositiveButton(R.string.action_update_now, null)
+        if (!mandatory) {
+            builder.setNegativeButton(R.string.action_later, null)
+        }
+
+        val dialog = builder.create()
+        dialog.setCanceledOnTouchOutside(!mandatory)
+        dialog.setOnDismissListener {
+            if (activeUpdateDialog === dialog) activeUpdateDialog = null
+        }
+        activeUpdateDialog = dialog
+        dialog.show()
+
+        var downloadedFile: File? = null
+        var downloading = false
+
+        val posBtn = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+        val negBtn = dialog.getButton(DialogInterface.BUTTON_NEGATIVE)
+
+        fun triggerInstall(apkFile: File) {
+            if (!AppUpdater.canRequestPackageInstalls(this)) {
+                pendingInstallApkFile = apkFile
+                ub.updateProgressContainer.visibility = View.GONE
+                ub.updateErrorText.text = getString(R.string.update_permission_needed)
+                ub.updateErrorText.visibility = View.VISIBLE
+                posBtn.isEnabled = true
+                posBtn.text = getString(R.string.action_open_settings)
+                negBtn?.isEnabled = !mandatory
+                return
+            }
+            if (!mandatory) {
+                dialog.dismiss()
+            }
+            launchApkInstaller(apkFile)
+        }
+
+        posBtn.setOnClickListener {
+            if (downloading) return@setOnClickListener
+            val ready = downloadedFile
+            if (ready != null && ready.isFile) {
+                if (!AppUpdater.canRequestPackageInstalls(this)) {
+                    pendingInstallApkFile = ready
+                    unknownSourcesLauncher.launch(AppUpdater.unknownSourcesSettingsIntent(this))
+                } else {
+                    triggerInstall(ready)
+                }
+                return@setOnClickListener
+            }
+
+            downloading = true
+            ub.updateErrorText.visibility = View.GONE
+            ub.updateProgressContainer.visibility = View.VISIBLE
+            ub.updateProgressBar.isIndeterminate = true
+            ub.updateProgressText.text = getString(R.string.update_downloading_indeterminate, "")
+            posBtn.isEnabled = false
+            negBtn?.isEnabled = false
+
+            val server = Prefs.serverUrl(this)
+            lifecycleScope.launch {
+                try {
+                    val file = withContext(Dispatchers.IO) {
+                        AppUpdater.downloadAndVerify(this@MainActivity, server, info) { read, total ->
+                            runOnUiThread {
+                                if (!dialog.isShowing) return@runOnUiThread
+                                if (total > 0L) {
+                                    val pct = ((read * 100L) / total).toInt().coerceIn(0, 100)
+                                    ub.updateProgressBar.isIndeterminate = false
+                                    ub.updateProgressBar.progress = pct
+                                    val human = "${AppUpdater.formatBytes(read)} / ${AppUpdater.formatBytes(total)}"
+                                    ub.updateProgressText.text = if (pct >= 100) {
+                                        getString(R.string.update_verifying)
+                                    } else {
+                                        getString(R.string.update_downloading, pct, human)
+                                    }
+                                } else {
+                                    ub.updateProgressBar.isIndeterminate = true
+                                    ub.updateProgressText.text = getString(
+                                        R.string.update_downloading_indeterminate,
+                                        AppUpdater.formatBytes(read),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    downloadedFile = file
+                    downloading = false
+                    triggerInstall(file)
+                } catch (e: Exception) {
+                    downloading = false
+                    if (dialog.isShowing) {
+                        ub.updateProgressContainer.visibility = View.GONE
+                        ub.updateErrorText.text = e.message ?: "Update download failed."
+                        ub.updateErrorText.visibility = View.VISIBLE
+                        posBtn.isEnabled = true
+                        posBtn.text = getString(R.string.action_update_now)
+                        negBtn?.isEnabled = !mandatory
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            startActivity(AppUpdater.installApkIntent(this, apkFile))
+        } catch (e: Exception) {
+            showSnack(e.message ?: "Could not open Android package installer.")
         }
     }
 
@@ -257,6 +488,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         binding.setupSubmitButton.setOnClickListener { submitOnboardingMoodle() }
+        binding.setupJoinShareBtn.setOnClickListener { showAcceptShareSheet() }
         renderSetupAuthMode()
     }
 
@@ -458,6 +690,17 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        binding.updateBannerActionBtn.setOnClickListener {
+            val info = latestUpdateInfo
+            if (info != null) {
+                val mandatory = AppUpdater.evaluate(info, BuildConfig.VERSION_CODE) is AppUpdater.Decision.MandatoryUpdate
+                showAppUpdateDialog(info, mandatory = mandatory)
+            } else {
+                checkForAppUpdate(manual = true)
+            }
+        }
+        binding.updateBannerCard.setOnClickListener { binding.updateBannerActionBtn.performClick() }
+
         binding.notifEnableBtn.setOnClickListener { requestNotificationsIfNeeded() }
         binding.notifDismissBtn.setOnClickListener {
             Prefs.setNotifBannerDismissed(this, true)
@@ -498,6 +741,9 @@ class MainActivity : AppCompatActivity() {
             }
             is MarkUiState.Finished -> {
                 binding.markingProgressCard.visibility = View.GONE
+                lastFailedBrowserMoodleId = state.result.results.firstOrNull {
+                    it.code == "browser_signin_required" || it.code == "captcha_required" || it.code == "mfa_required"
+                }?.moodleId ?: state.result.moodleId.takeIf { it > 0L }
                 renderOutcomeBanner(state.alert)
                 val key = "${state.result.id}:${state.result.createdAt}:${state.result.code}"
                 if (key != lastFinishedMarkKey) {
@@ -553,7 +799,7 @@ class MainActivity : AppCompatActivity() {
                 binding.markResultActionBtn.text = getString(R.string.action_update_credentials)
                 binding.markResultActionBtn.setOnClickListener {
                     val active = activeMoodle()
-                    if (active != null) showMoodleFormSheet(editing = active)
+                    if (active != null && active.isOwner) showMoodleFormSheet(editing = active)
                     else showManageMoodlesSheet()
                 }
             }
@@ -561,13 +807,14 @@ class MainActivity : AppCompatActivity() {
                 binding.markResultActionBtn.visibility = View.VISIBLE
                 binding.markResultActionBtn.text = getString(R.string.action_sign_in_browser)
                 binding.markResultActionBtn.setOnClickListener {
-                    val active = activeMoodle()
-                    if (active != null) {
+                    val target = lastFailedBrowserMoodleId?.let { id -> moodles.firstOrNull { it.id == id } }
+                        ?: activeMoodle()
+                    if (target != null) {
                         launchBrowserLogin(
-                            moodleUrl = active.url,
-                            moodleId = active.id,
-                            moodleName = active.name,
-                            moodleEmail = active.moodleEmail,
+                            moodleUrl = target.url,
+                            moodleId = target.id,
+                            moodleName = target.name,
+                            moodleEmail = target.moodleEmail,
                         )
                     } else {
                         showMoodleFormSheet(editing = null)
@@ -600,6 +847,7 @@ class MainActivity : AppCompatActivity() {
                 binding.authContainer.visibility = View.GONE
                 binding.onboardingContainer.visibility = View.GONE
                 binding.homeContainer.visibility = View.VISIBLE
+                renderUpdateBanner()
                 updateNotificationBanner()
                 renderActiveMoodle()
             }
@@ -624,6 +872,8 @@ class MainActivity : AppCompatActivity() {
         binding.activeMoodleName.text = active.displayName
         val host = MoodleConnection.hostOf(active.url)
         binding.activeMoodleEmail.text = when {
+            !active.isOwner && active.ownerEmail.isNotBlank() ->
+                getString(R.string.shared_by_subtitle, active.ownerEmail, host.ifBlank { active.url })
             active.moodleEmail.isNotBlank() -> active.moodleEmail
             active.isBrowserAuth && host.isNotBlank() -> getString(R.string.browser_auth_subtitle, host)
             else -> host
@@ -765,9 +1015,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== QR SCANNING & SHARE INTENT ====================
+    // ==================== QR SCANNING, DEEP LINKS & SHARE INTENT ====================
 
-    private fun launchQrScanner() {
+    private fun launchQrScanner(
+        shareOnly: Boolean = false,
+        onShareTokenScanned: ((String) -> Unit)? = null,
+    ) {
         try {
             val options = GmsBarcodeScannerOptions.Builder()
                 .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
@@ -777,6 +1030,21 @@ class MainActivity : AppCompatActivity() {
             scanner.startScan()
                 .addOnSuccessListener { barcode ->
                     val raw = barcode.rawValue
+                    if (shareOnly) {
+                        val tok = Links.extractShareTokenOrRaw(raw)
+                        if (tok != null) {
+                            onShareTokenScanned?.invoke(tok)
+                        } else {
+                            showSnack(getString(R.string.error_invalid_share_code))
+                        }
+                        return@addOnSuccessListener
+                    }
+                    // Detect MoodleMark share QR codes automatically alongside attendance QR codes.
+                    val shareToken = Links.extractShareToken(raw)
+                    if (shareToken != null) {
+                        showAcceptShareSheet(prefillToken = shareToken)
+                        return@addOnSuccessListener
+                    }
                     val url = Links.firstUrl(raw)
                     if (url != null) {
                         startMark(url)
@@ -786,48 +1054,450 @@ class MainActivity : AppCompatActivity() {
                 }
                 .addOnFailureListener {
                     showSnack(getString(R.string.scanner_unavailable))
-                    showPasteLinkSheet()
+                    if (!shareOnly) showPasteLinkSheet()
                 }
         } catch (_: Exception) {
             showSnack(getString(R.string.scanner_unavailable))
-            showPasteLinkSheet()
+            if (!shareOnly) showPasteLinkSheet()
         }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
-            ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
-        val link = Links.firstUrl(shared) ?: run {
-            showSnack(getString(R.string.error_paste_valid_link))
-            return
-        }
-        // Clear action so configuration changes don't re-trigger the same share.
-        intent.action = Intent.ACTION_MAIN
+        when (intent?.action) {
+            Intent.ACTION_VIEW -> {
+                val raw = intent.dataString ?: return
+                val shareToken = Links.extractShareToken(raw) ?: return
+                intent.action = Intent.ACTION_MAIN
+                intent.data = null
+                handleIncomingShareInvite(shareToken)
+            }
+            Intent.ACTION_SEND -> {
+                val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                intent.action = Intent.ACTION_MAIN
 
+                val shareToken = Links.extractShareToken(shared)
+                if (shareToken != null) {
+                    handleIncomingShareInvite(shareToken)
+                    return
+                }
+                val link = Links.firstUrl(shared) ?: run {
+                    showSnack(getString(R.string.error_paste_valid_link))
+                    return
+                }
+                if (!Prefs.isSignedIn(this)) {
+                    Prefs.setPendingShareLink(this, link)
+                    showSnack(getString(R.string.share_saved_sign_in))
+                    return
+                }
+                if (moodlesLoadedOnce && moodles.isEmpty()) {
+                    Prefs.setPendingShareLink(this, link)
+                    showSnack("Connect your Moodle first — your shared link will mark automatically.")
+                    return
+                }
+                startMark(link)
+            }
+        }
+    }
+
+    private fun handleIncomingShareInvite(token: String) {
         if (!Prefs.isSignedIn(this)) {
-            Prefs.setPendingShareLink(this, link)
-            showSnack(getString(R.string.share_saved_sign_in))
+            Prefs.setPendingShareInvite(this, token)
+            showSnack(getString(R.string.share_invite_saved_sign_in))
             return
         }
-        if (moodlesLoadedOnce && moodles.isEmpty()) {
-            Prefs.setPendingShareLink(this, link)
-            showSnack("Connect your Moodle first — your shared link will mark automatically.")
-            return
-        }
-        startMark(link)
+        showAcceptShareSheet(prefillToken = token)
     }
 
     private fun consumePendingShareIfReady() {
-        val pending = Prefs.pendingShareLink(this) ?: return
-        if (!Prefs.isSignedIn(this) || moodles.isEmpty()) return
+        if (!Prefs.isSignedIn(this)) return
+        val pendingInvite = Prefs.pendingShareInvite(this)
+        if (!pendingInvite.isNullOrBlank()) {
+            Prefs.setPendingShareInvite(this, null)
+            showAcceptShareSheet(prefillToken = pendingInvite)
+            return
+        }
+        val pendingLink = Prefs.pendingShareLink(this) ?: return
+        if (moodles.isEmpty()) return
         Prefs.setPendingShareLink(this, null)
-        startMark(pending)
+        startMark(pendingLink)
     }
 
     private fun startMark(link: String) {
-        // Omit moodleId so the server matches the attendance URL against all connected Moodles.
+        // Omit moodleId so the server marks all matching auto_mark=true accounts in parallel.
         MarkService.start(this, link, null)
+    }
+
+    // ==================== ACCOUNT SHARING SHEETS ====================
+
+    private fun showShareMoodleSheet(moodle: MoodleConnection) {
+        val dialog = BottomSheetDialog(this)
+        val sb = SheetShareMoodleBinding.inflate(layoutInflater)
+        dialog.setContentView(sb.root)
+
+        sb.shareSheetTitle.text = getString(R.string.share_sheet_title, moodle.displayName)
+        var latestInvite: CreatedShareInvite? = null
+
+        fun showErr(msg: String?) {
+            if (msg.isNullOrBlank()) {
+                sb.shareErrorText.visibility = View.GONE
+            } else {
+                sb.shareErrorText.text = msg
+                sb.shareErrorText.visibility = View.VISIBLE
+            }
+        }
+
+        fun loadShares() {
+            val server = Prefs.serverUrl(this)
+            val token = Prefs.token(this) ?: return
+            lifecycleScope.launch {
+                try {
+                    val state = withContext(Dispatchers.IO) { Api.listMoodleShares(server, token, moodle.id) }
+                    if (!dialog.isShowing) return@launch
+                    sb.shareLinkedContainer.removeAllViews()
+                    sb.shareLinkedEmpty.visibility = if (state.shares.isEmpty()) View.VISIBLE else View.GONE
+                    for (recipient in state.shares) {
+                        sb.shareLinkedContainer.addView(
+                            buildShareRowView(
+                                title = recipient.email,
+                                subtitle = TimeFormat.formatRelative(recipient.createdAt).let { ago ->
+                                    if (ago.isNotBlank()) "Linked $ago" else "Linked"
+                                },
+                                onRevoke = {
+                                    lifecycleScope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                Api.revokeMoodleShare(server, token, moodle.id, recipient.userId)
+                                            }
+                                            showSnack(getString(R.string.share_access_revoked, recipient.email))
+                                            loadShares()
+                                            refreshMoodles()
+                                        } catch (e: ApiException) {
+                                            if (e.isUnauthorized) {
+                                                dialog.dismiss()
+                                                handleUnauthorized()
+                                            } else {
+                                                showErr(e.message)
+                                            }
+                                        } catch (e: Exception) {
+                                            showErr(e.message ?: "Could not revoke access")
+                                        }
+                                    }
+                                },
+                            )
+                        )
+                    }
+
+                    sb.sharePendingContainer.removeAllViews()
+                    sb.sharePendingHeader.visibility = if (state.invites.isEmpty()) View.GONE else View.VISIBLE
+                    for (inv in state.invites) {
+                        sb.sharePendingContainer.addView(
+                            buildShareRowView(
+                                title = "Invite #${inv.id}",
+                                subtitle = "Expires ${TimeFormat.formatRelative(inv.expiresAt).ifBlank { inv.expiresAt }}",
+                                onRevoke = {
+                                    lifecycleScope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                Api.revokeShareInvite(server, token, moodle.id, inv.id)
+                                            }
+                                            showSnack(getString(R.string.share_invite_revoked))
+                                            loadShares()
+                                        } catch (e: ApiException) {
+                                            if (e.isUnauthorized) {
+                                                dialog.dismiss()
+                                                handleUnauthorized()
+                                            } else {
+                                                showErr(e.message)
+                                            }
+                                        } catch (e: Exception) {
+                                            showErr(e.message ?: "Could not revoke invite")
+                                        }
+                                    }
+                                },
+                            )
+                        )
+                    }
+                } catch (e: ApiException) {
+                    if (e.isUnauthorized) {
+                        dialog.dismiss()
+                        handleUnauthorized()
+                    } else {
+                        showErr(e.message)
+                    }
+                } catch (e: Exception) {
+                    showErr(e.message ?: "Could not load sharing details")
+                }
+            }
+        }
+
+        sb.shareCreateInviteBtn.setOnClickListener {
+            val server = Prefs.serverUrl(this)
+            val token = Prefs.token(this) ?: return@setOnClickListener
+            showErr(null)
+            sb.shareCreateInviteBtn.isEnabled = false
+            sb.shareCreateInviteBtn.text = ""
+            sb.shareCreateProgress.visibility = View.VISIBLE
+
+            lifecycleScope.launch {
+                try {
+                    val created = withContext(Dispatchers.IO) { Api.createShareInvite(server, token, moodle.id) }
+                    val qrBitmap = withContext(Dispatchers.Default) {
+                        QrCode.renderBitmap(created.shareUrl.ifBlank { created.deepLink }, targetSizePx = 600)
+                    }
+                    if (!dialog.isShowing) return@launch
+                    latestInvite = created
+                    sb.shareQrImage.setImageBitmap(qrBitmap)
+                    sb.shareGeneratedUrlText.text = created.shareUrl.ifBlank { created.token }
+                    sb.shareGeneratedMeta.text = "Single-use · expires in 24 hours"
+                    sb.shareGeneratedCard.visibility = View.VISIBLE
+                    loadShares()
+                } catch (e: ApiException) {
+                    if (e.isUnauthorized) {
+                        dialog.dismiss()
+                        handleUnauthorized()
+                    } else {
+                        showErr(e.message)
+                    }
+                } catch (e: Exception) {
+                    showErr(e.message ?: "Could not create sharing link")
+                } finally {
+                    sb.shareCreateInviteBtn.isEnabled = true
+                    sb.shareCreateInviteBtn.text = getString(R.string.action_create_share_link)
+                    sb.shareCreateProgress.visibility = View.GONE
+                }
+            }
+        }
+
+        sb.shareCopyLinkBtn.setOnClickListener {
+            val inv = latestInvite ?: return@setOnClickListener
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("MoodleMark Share Link", inv.shareUrl.ifBlank { inv.token }))
+            showSnack(getString(R.string.share_link_copied))
+        }
+
+        sb.shareSystemBtn.setOnClickListener {
+            val inv = latestInvite ?: return@setOnClickListener
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(
+                    Intent.EXTRA_TEXT,
+                    "Join my shared Moodle (${moodle.displayName}) on MoodleMark:\n${inv.shareUrl.ifBlank { inv.deepLink }}",
+                )
+            }
+            startActivity(Intent.createChooser(send, getString(R.string.action_share_link)))
+        }
+
+        dialog.show()
+        loadShares()
+    }
+
+    private fun buildShareRowView(title: String, subtitle: String, onRevoke: () -> Unit): View {
+        val density = resources.displayMetrics.density
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (6 * density).toInt(), 0, (6 * density).toInt())
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val titleTv = TextView(this).apply {
+            text = title
+            textSize = 14f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+        }
+        val subTv = TextView(this).apply {
+            text = subtitle
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+        }
+        textCol.addView(titleTv)
+        textCol.addView(subTv)
+
+        val revokeBtn = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            text = getString(R.string.action_revoke)
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_err_fg))
+            setOnClickListener { onRevoke() }
+        }
+        row.addView(textCol)
+        row.addView(revokeBtn)
+        return row
+    }
+
+    private fun showAcceptShareSheet(prefillToken: String? = null) {
+        val dialog = BottomSheetDialog(this)
+        val sb = SheetAcceptShareBinding.inflate(layoutInflater)
+        dialog.setContentView(sb.root)
+
+        if (!prefillToken.isNullOrBlank()) {
+            sb.acceptShareTokenInput.setText(prefillToken)
+        }
+
+        fun setLoading(loading: Boolean) {
+            sb.acceptShareSubmitBtn.isEnabled = !loading
+            sb.acceptShareSubmitBtn.text = if (loading) "" else getString(R.string.action_join_moodle)
+            sb.acceptShareProgress.visibility = if (loading) View.VISIBLE else View.GONE
+            sb.acceptSharePasteBtn.isEnabled = !loading
+            sb.acceptShareScanBtn.isEnabled = !loading
+        }
+
+        fun submit() {
+            val raw = sb.acceptShareTokenInput.text?.toString().orEmpty()
+            val inviteToken = Links.extractShareTokenOrRaw(raw)
+            if (inviteToken == null) {
+                sb.acceptShareError.text = getString(R.string.error_invalid_share_code)
+                sb.acceptShareError.visibility = View.VISIBLE
+                return
+            }
+            val alias = sb.acceptShareAliasInput.text?.toString()?.trim().orEmpty()
+            val server = Prefs.serverUrl(this)
+            val authToken = Prefs.token(this)
+            if (authToken.isNullOrBlank()) {
+                dialog.dismiss()
+                handleUnauthorized()
+                return
+            }
+            sb.acceptShareError.visibility = View.GONE
+            setLoading(true)
+
+            lifecycleScope.launch {
+                try {
+                    val linked = withContext(Dispatchers.IO) {
+                        Api.acceptShareInvite(server, authToken, inviteToken, alias.ifBlank { null })
+                    }
+                    Prefs.setSelectedMoodleId(this@MainActivity, linked.id)
+                    dialog.dismiss()
+                    showSnack("Joined ${linked.displayName}.")
+                    refreshAllData()
+                } catch (e: ApiException) {
+                    if (e.isUnauthorized) {
+                        dialog.dismiss()
+                        handleUnauthorized()
+                    } else {
+                        sb.acceptShareError.text = e.message
+                        sb.acceptShareError.visibility = View.VISIBLE
+                    }
+                } catch (e: Exception) {
+                    sb.acceptShareError.text = e.message ?: "Could not join shared Moodle"
+                    sb.acceptShareError.visibility = View.VISIBLE
+                } finally {
+                    setLoading(false)
+                }
+            }
+        }
+
+        sb.acceptSharePasteBtn.setOnClickListener {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cm?.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(this)
+                ?.toString()
+            val tok = Links.extractShareTokenOrRaw(clip)
+            if (tok != null) {
+                sb.acceptShareTokenInput.setText(tok)
+                sb.acceptShareTokenInput.setSelection(tok.length)
+                sb.acceptShareError.visibility = View.GONE
+            } else {
+                sb.acceptShareError.text = getString(R.string.error_invalid_share_code)
+                sb.acceptShareError.visibility = View.VISIBLE
+            }
+        }
+
+        sb.acceptShareScanBtn.setOnClickListener {
+            launchQrScanner(shareOnly = true) { scannedToken ->
+                sb.acceptShareTokenInput.setText(scannedToken)
+                sb.acceptShareTokenInput.setSelection(scannedToken.length)
+                sb.acceptShareError.visibility = View.GONE
+            }
+        }
+
+        sb.acceptShareAliasInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                submit()
+                true
+            } else {
+                false
+            }
+        }
+        sb.acceptShareSubmitBtn.setOnClickListener { submit() }
+        dialog.show()
+    }
+
+    private fun showRenameSharedMoodleDialog(moodle: MoodleConnection) {
+        val density = resources.displayMetrics.density
+        val padH = (20 * density).toInt()
+        val padTop = (8 * density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padH, padTop, padH, 0)
+        }
+        val inputLayout = TextInputLayout(this).apply {
+            hint = getString(R.string.rename_shared_hint)
+        }
+        val editText = TextInputEditText(this).apply {
+            setText(moodle.alias.ifBlank { moodle.displayName })
+            maxLines = 1
+        }
+        inputLayout.addView(editText)
+        container.addView(inputLayout)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.rename_shared_title, moodle.displayName))
+            .setView(container)
+            .setNegativeButton(R.string.action_cancel, null)
+            .setPositiveButton(R.string.action_save) { _, _ ->
+                val newAlias = editText.text?.toString()?.trim().orEmpty()
+                val server = Prefs.serverUrl(this)
+                val token = Prefs.token(this) ?: return@setPositiveButton
+                lifecycleScope.launch {
+                    try {
+                        val updated = withContext(Dispatchers.IO) {
+                            Api.updateMoodle(server, token, moodle.id, alias = newAlias)
+                        }
+                        showSnack("Renamed to ${updated.displayName}.")
+                        refreshAllData()
+                    } catch (e: ApiException) {
+                        if (e.isUnauthorized) handleUnauthorized() else showSnack(e.message)
+                    } catch (e: Exception) {
+                        showSnack(e.message ?: "Could not rename Moodle")
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun confirmLeaveSharedMoodle(moodle: MoodleConnection, parentDialog: BottomSheetDialog) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.confirm_leave_title, moodle.displayName))
+            .setMessage(R.string.confirm_leave_body)
+            .setNegativeButton(R.string.action_cancel, null)
+            .setPositiveButton(R.string.action_leave) { _, _ ->
+                val server = Prefs.serverUrl(this)
+                val token = Prefs.token(this) ?: return@setPositiveButton
+                lifecycleScope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { Api.leaveMoodleShare(server, token, moodle.id) }
+                        parentDialog.dismiss()
+                        showSnack(getString(R.string.moodle_left))
+                        refreshAllData()
+                    } catch (e: ApiException) {
+                        if (e.isUnauthorized) {
+                            parentDialog.dismiss()
+                            handleUnauthorized()
+                        } else {
+                            showSnack(e.message)
+                        }
+                    } catch (e: Exception) {
+                        showSnack(e.message ?: "Could not leave shared Moodle")
+                    }
+                }
+            }
+            .show()
     }
 
     // ==================== BOTTOM SHEETS ====================
@@ -839,6 +1509,12 @@ class MainActivity : AppCompatActivity() {
 
         fun submit() {
             val raw = sb.pasteLinkInput.text?.toString().orEmpty()
+            val shareToken = Links.extractShareToken(raw)
+            if (shareToken != null) {
+                dialog.dismiss()
+                showAcceptShareSheet(prefillToken = shareToken)
+                return
+            }
             val link = Links.firstUrl(raw)
             if (link == null) {
                 sb.pasteErrorText.text = getString(R.string.error_paste_valid_link)
@@ -856,7 +1532,7 @@ class MainActivity : AppCompatActivity() {
                 ?.getItemAt(0)
                 ?.coerceToText(this)
                 ?.toString()
-            val link = Links.firstUrl(clip)
+            val link = Links.firstUrl(clip) ?: Links.extractShareToken(clip)?.let { "moodlemark://share/$it" }
             if (link != null) {
                 sb.pasteLinkInput.setText(link)
                 sb.pasteLinkInput.setSelection(link.length)
@@ -883,7 +1559,8 @@ class MainActivity : AppCompatActivity() {
         val sb = SheetManageMoodlesBinding.inflate(layoutInflater)
         dialog.setContentView(sb.root)
 
-        val adapter = MoodleManageAdapter(
+        lateinit var adapter: MoodleManageAdapter
+        adapter = MoodleManageAdapter(
             onSelect = { moodle ->
                 Prefs.setSelectedMoodleId(this, moodle.id)
                 renderActiveMoodle()
@@ -898,21 +1575,55 @@ class MainActivity : AppCompatActivity() {
                     moodleEmail = moodle.moodleEmail,
                 )
             },
+            onShare = { moodle ->
+                dialog.dismiss()
+                showShareMoodleSheet(moodle)
+            },
+            onToggleAutoMark = { moodle, enabled ->
+                val server = Prefs.serverUrl(this)
+                val token = Prefs.token(this) ?: return@MoodleManageAdapter
+                lifecycleScope.launch {
+                    try {
+                        val updated = withContext(Dispatchers.IO) {
+                            Api.updateMoodle(server, token, moodle.id, autoMark = enabled)
+                        }
+                        moodles = moodles.map { if (it.id == updated.id) updated else it }
+                        adapter.submit(moodles, activeMoodle()?.id ?: -1L)
+                    } catch (e: ApiException) {
+                        adapter.submit(moodles, activeMoodle()?.id ?: -1L)
+                        if (e.isUnauthorized) {
+                            dialog.dismiss()
+                            handleUnauthorized()
+                        } else {
+                            showSnack(e.message)
+                        }
+                    } catch (e: Exception) {
+                        adapter.submit(moodles, activeMoodle()?.id ?: -1L)
+                        showSnack(e.message ?: "Could not update Auto-mark setting")
+                    }
+                }
+            },
             onEdit = { moodle ->
                 dialog.dismiss()
-                showMoodleFormSheet(editing = moodle)
+                if (moodle.isOwner) showMoodleFormSheet(editing = moodle)
+                else showRenameSharedMoodleDialog(moodle)
             },
             onClearSession = { moodle ->
                 revokeMoodleSession(moodle, dialog)
             },
             onRemove = { moodle ->
-                confirmRemoveMoodle(moodle, dialog)
+                if (moodle.isOwner) confirmRemoveMoodle(moodle, dialog)
+                else confirmLeaveSharedMoodle(moodle, dialog)
             },
         )
         sb.manageMoodlesRecycler.layoutManager = LinearLayoutManager(this)
         sb.manageMoodlesRecycler.adapter = adapter
         adapter.submit(moodles, activeMoodle()?.id ?: -1L)
 
+        sb.manageJoinShareBtn.setOnClickListener {
+            dialog.dismiss()
+            showAcceptShareSheet()
+        }
         sb.manageAddMoodleBtn.setOnClickListener {
             dialog.dismiss()
             showMoodleFormSheet(editing = null)
@@ -955,7 +1666,7 @@ class MainActivity : AppCompatActivity() {
                         withContext(Dispatchers.IO) { Api.deleteMoodle(server, token, moodle.id) }
                         parentDialog.dismiss()
                         showSnack(getString(R.string.moodle_removed))
-                        refreshMoodles()
+                        refreshAllData()
                     } catch (e: ApiException) {
                         if (e.isUnauthorized) {
                             parentDialog.dismiss()
@@ -1202,6 +1913,14 @@ class MainActivity : AppCompatActivity() {
             else R.string.settings_notifications_off
         )
         sb.settingsServerValue.text = Prefs.serverUrl(this)
+        val pendingUpd = latestUpdateInfo
+        sb.settingsUpdateSummary.text = if (pendingUpd != null &&
+            AppUpdater.evaluate(pendingUpd, BuildConfig.VERSION_CODE) !is AppUpdater.Decision.UpToDate
+        ) {
+            getString(R.string.settings_updates_available, pendingUpd.versionName.ifBlank { "#${pendingUpd.versionCode}" })
+        } else {
+            getString(R.string.settings_updates_up_to_date, BuildConfig.VERSION_NAME)
+        }
         sb.settingsVersionText.text = getString(R.string.version_label, BuildConfig.VERSION_NAME)
 
         sb.settingsMoodlesRow.setOnClickListener {
@@ -1216,6 +1935,10 @@ class MainActivity : AppCompatActivity() {
         sb.settingsServerRow.setOnClickListener {
             dialog.dismiss()
             showServerUrlSheet()
+        }
+        sb.settingsUpdateRow.setOnClickListener {
+            dialog.dismiss()
+            checkForAppUpdate(manual = true)
         }
         sb.settingsSignOutBtn.setOnClickListener {
             dialog.dismiss()
@@ -1247,6 +1970,11 @@ class MainActivity : AppCompatActivity() {
             Prefs.setServerUrl(this, raw)
             updateServerFooter()
             dialog.dismiss()
+            if (changed) {
+                latestUpdateInfo = null
+                updatePromptShownThisLaunch = false
+                checkForAppUpdate(manual = false)
+            }
             if (changed && Prefs.isSignedIn(this)) {
                 signOut(callServer = false, message = "Server updated. Sign in to continue.")
             } else {

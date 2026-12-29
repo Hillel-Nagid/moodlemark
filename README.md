@@ -22,32 +22,44 @@ GET    /healthz                          -> {"status":"ok"}
 GET    /                                 -> Landing page HTML (or JSON overview with ?format=json)
 GET    /moodlemark.apk                   -> Signed Android release APK
 GET    /moodlemark.apk.sha256            -> "<sha256>  MoodleMark.apk"
-GET    /api/apk/info                     -> Cached APK metadata (version, size, sha256)
+GET    /api/apk/info                     -> Cached APK metadata & update policy (version_code, min_version_code, release_notes, sha256)
+GET    /share/{token}                    -> Public invite fallback page (deep link + copyable code + APK download)
+GET    /.well-known/assetlinks.json      -> Android App Links verification (when ANDROID_APP_CERT_SHA256 is set)
 
 POST   /api/auth/register                {"email","password"} -> 201 {token, token_type, expires_in, user}
 POST   /api/auth/login                   {"email","password"} -> 200 {token, token_type, expires_in, user}
-POST   /api/auth/logout                  -> 204 (revokes token & clears cached Moodle sessions)
+POST   /api/auth/logout                  -> 204 (revokes token & clears unshared cached Moodle sessions)
 
-GET    /api/moodles                      -> 200 {moodles: [{id, url, name, moodle_email, session_state, warmed_at, last_error, last_error_code}]}
-POST   /api/moodles                      {"url","name?","moodle_email","moodle_password","skip_verify?"} -> 201/200 Moodle (422 on bad creds/MFA/unreachable)
-PUT    /api/moodles/{id}                 {"name?","moodle_email?","moodle_password?","skip_verify?"} -> 200 Moodle
-DELETE /api/moodles/{id}                 -> 204 (deletes connection & cached session)
-DELETE /api/moodles/{id}/session         -> 204 (drops cached session only)
+GET    /api/moodles                      -> 200 {moodles: [{id, url, name, moodle_email, auth_mode, session_state, is_owner, owner_email, auto_mark, share_count, ...}]}
+POST   /api/moodles                      {"url","name?","moodle_email?","moodle_password?","auth_mode?","cookies?","skip_verify?"} -> 201/200 Moodle
+PUT    /api/moodles/{id}                 {"name?","alias?","moodle_email?","moodle_password?","auto_mark?","skip_verify?"} -> 200 Moodle
+DELETE /api/moodles/{id}                 -> 204 (owner-only; deletes connection & cached session)
+POST   /api/moodles/{id}/session         {"cookies","name?","moodle_email?"} -> 200 Moodle (owner or linked recipient browser re-auth)
+DELETE /api/moodles/{id}/session         -> 204 (owner-only; drops cached session & saved cookies)
 
-POST   /api/warm                         {"moodle_id?","moodle_url?"} -> 200 {warmed: [{id, url, name, session_state, warmed_at, reused, duration_ms, error, code}]}
-POST   /api/attendance/mark              {"link","moodle_id?"} -> SSE stream (event: step + event: result)
-GET    /api/attendance/history?limit=20  -> 200 {marks: [{id, moodle_id, moodle_name, link, status, code, method, detail, duration_ms, created_at}]}
+GET    /api/moodles/{id}/shares                   -> 200 {shares: [...], invites: [...]} (owner-only)
+POST   /api/moodles/{id}/shares/invites           -> 201 {id, moodle_id, token, share_url, deep_link, expires_at} (owner-only, single-use)
+DELETE /api/moodles/{id}/shares/invites/{inviteId}-> 204 (owner-only; revokes pending invite)
+DELETE /api/moodles/{id}/shares/{userId}          -> 204 (owner-only; revokes recipient access & hides history)
+DELETE /api/moodles/{id}/leave                    -> 204 (recipient leaves shared Moodle)
+POST   /api/shares/accept                         {"token","alias?"} -> 200 Moodle (redeems single-use invite)
+
+POST   /api/warm                         {"moodle_id?","moodle_url?"} -> 200 {warmed: [...]}
+POST   /api/attendance/mark              {"link","moodle_id?"} -> SSE stream (step + account_result? + result)
+GET    /api/attendance/history?limit=20  -> 200 {marks: [{id, moodle_id, moodle_name, triggered_by_email, triggered_by_self, status, code, ...}]}
 ```
 
 ### Typed Result Codes (`result.code`)
 
 - `confirmed` — attendance recorded (`method`: `auto` or `form`)
 - `already_marked` — attendance was already recorded (`status`: `confirmed`, `method`: `already`)
+- `partial_confirmed` — multi-account mark confirmed some matching accounts while at least one failed (`results` contains per-account outcomes)
 - `window_expired` — attendance window closed/timed out (`status`: `timeout`)
 - `bad_credentials` — Moodle rejected stored credentials
 - `mfa_required` — Moodle/IdP requires an OTP/MFA code
 - `password_required` — attendance session requires an instructor-set student password
 - `moodle_not_configured` — link does not match a connected Moodle
+- `auto_mark_disabled` — all matching Moodle accounts have `auto_mark` disabled
 - `moodle_unreachable` — network error or Moodle timeout
 - `unconfirmed_page` — Moodle returned an unrecognized page (includes a visible-text excerpt)
 - `invalid_link` — invalid or restricted URL
@@ -66,10 +78,16 @@ Environment variables:
 | `ADDR` | `:9623` | HTTP listen address |
 | `DB_PATH` | `moodlemark.db` | SQLite database path |
 | `KEY_FILE` | `moodlemark.key` | 32-byte AES-256-GCM master key file |
-| `APK_PATH` | `moodlemark-release.apk` | Android APK served on `/moodlemark.apk` |
-| `PUBLIC_URL` | *(derived from request)* | Canonical public URL for the landing page |
+| `APK_PATH` | `moodlemark-release.apk` | Android APK served on `/moodlemark.apk` (versionCode/versionName auto-parsed from manifest) |
+| `PUBLIC_URL` | *(derived from request)* | Canonical public URL for the landing page & share links |
 | `REPO_URL` | `https://github.com/Hillel-Nagid/moodlemark` | Source link shown on the landing page |
-| `APP_VERSION` | `2.0.0` | Version string (also settable via `-ldflags`) |
+| `APP_VERSION` | `2.1.0` | Fallback version string (also settable via `-ldflags`) |
+| `APP_VERSION_CODE` | `3` | Fallback Android `versionCode` if APK manifest cannot be parsed |
+| `MIN_ANDROID_VERSION_CODE` | `0` | Minimum allowed Android `versionCode` for mandatory in-app updates (`0` = optional only) |
+| `UPDATE_NOTES` | *(empty)* | Optional release notes displayed in mobile update prompts |
+| `UPDATE_POLICY_FILE` | `<DB_DIR>/update-policy.json` | Optional hot-reloaded JSON file overriding `min_version_code` / `release_notes` without restart |
+| `ANDROID_APP_CERT_SHA256` | *(empty)* | Optional comma-separated SHA-256 signing cert fingerprint(s) for `/.well-known/assetlinks.json` |
+| `SHARE_INVITE_TTL` | `24h` | Expiration window for single-use Moodle sharing links |
 | `SESSION_FRESHNESS` | `5m` | Trust window between `/my/` liveness refreshes |
 | `KEEP_ALIVE_WINDOW` | `90m` | Bounded keep-alive duration after warming |
 | `MARK_DEADLINE` | `60s` | Hard cap for one mark request |

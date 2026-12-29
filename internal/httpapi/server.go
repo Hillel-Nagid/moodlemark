@@ -1,4 +1,5 @@
-// Package httpapi exposes the MoodleMark v2 REST + SSE API and embedded landing page.
+// Package httpapi exposes the MoodleMark v2 REST + SSE API, APK update
+// metadata, Moodle sharing invite pages, and embedded landing page.
 package httpapi
 
 import (
@@ -23,6 +24,9 @@ import (
 //go:embed landing.html
 var landingHTML string
 
+//go:embed share_page.html
+var sharePageHTML string
+
 //go:embed assets/app-preview-light.png
 var appPreviewLightPNG []byte
 
@@ -44,25 +48,32 @@ type landingPageData struct {
 }
 
 type cachedAPK struct {
-	path      string
-	size      int64
-	modTime   time.Time
-	sha256Hex string
+	path        string
+	size        int64
+	modTime     time.Time
+	sha256Hex   string
+	versionCode int
+	versionName string
 }
 
 type Server struct {
-	cfg       config.Config
-	store     *store.Store
-	key       []byte
-	att       *att.Service
-	inner     *http.ServeMux
-	landingT  *template.Template
-	authLimit *rateLimiter
-	warmLimit *rateLimiter
-	markLimit *rateLimiter
+	cfg        config.Config
+	store      *store.Store
+	key        []byte
+	att        *att.Service
+	inner      *http.ServeMux
+	landingT   *template.Template
+	sharePageT *template.Template
+	authLimit  *rateLimiter
+	warmLimit  *rateLimiter
+	markLimit  *rateLimiter
+	shareLimit *rateLimiter
 
 	apkMu    sync.Mutex
 	apkCache cachedAPK
+
+	policyMu    sync.Mutex
+	policyCache cachedUpdatePolicy
 }
 
 func New(cfg config.Config, st *store.Store, key []byte, svc *att.Service) *Server {
@@ -72,17 +83,24 @@ func New(cfg config.Config, st *store.Store, key []byte, svc *att.Service) *Serv
 	if cfg.RepoURL == "" {
 		cfg.RepoURL = config.DefaultRepoURL
 	}
+	if cfg.ShareInviteTTL <= 0 {
+		cfg.ShareInviteTTL = 24 * time.Hour
+	}
 	s := &Server{
-		cfg:       cfg,
-		store:     st,
-		key:       key,
-		att:       svc,
-		authLimit: newRateLimiter(20, 10),
-		warmLimit: newRateLimiter(30, 10),
-		markLimit: newRateLimiter(60, 15),
+		cfg:        cfg,
+		store:      st,
+		key:        key,
+		att:        svc,
+		authLimit:  newRateLimiter(20, 10),
+		warmLimit:  newRateLimiter(30, 10),
+		markLimit:  newRateLimiter(60, 15),
+		shareLimit: newRateLimiter(20, 10),
 	}
 	if tmpl, err := template.New("landing").Parse(landingHTML); err == nil {
 		s.landingT = tmpl
+	}
+	if tmpl, err := template.New("share_page").Parse(sharePageHTML); err == nil {
+		s.sharePageT = tmpl
 	}
 
 	mux := http.NewServeMux()
@@ -90,6 +108,8 @@ func New(cfg config.Config, st *store.Store, key []byte, svc *att.Service) *Serv
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /favicon.svg", s.handleFavicon)
 	mux.HandleFunc("GET /favicon.ico", s.handleFavicon)
+	mux.HandleFunc("GET /.well-known/assetlinks.json", s.handleAssetLinks)
+	mux.HandleFunc("GET /share/{token}", s.handleShareLandingPage)
 	mux.HandleFunc("GET /assets/app-preview-light.png", s.handleAssetPNG(appPreviewLightPNG))
 	mux.HandleFunc("GET /assets/app-preview-dark.png", s.handleAssetPNG(appPreviewDarkPNG))
 	mux.HandleFunc("GET /moodlemark.apk", s.handleDownloadAPK)
@@ -108,6 +128,13 @@ func New(cfg config.Config, st *store.Store, key []byte, svc *att.Service) *Serv
 	mux.HandleFunc("DELETE /api/moodles/{id}", s.requireUser(s.handleDeleteMoodle))
 	mux.HandleFunc("POST /api/moodles/{id}/session", s.requireUser(s.limitUser(s.warmLimit, s.handleImportMoodleSession)))
 	mux.HandleFunc("DELETE /api/moodles/{id}/session", s.requireUser(s.handleRevokeMoodleSession))
+
+	mux.HandleFunc("GET /api/moodles/{id}/shares", s.requireUser(s.handleListMoodleShares))
+	mux.HandleFunc("POST /api/moodles/{id}/shares/invites", s.requireUser(s.limitUser(s.shareLimit, s.handleCreateShareInvite)))
+	mux.HandleFunc("DELETE /api/moodles/{id}/shares/invites/{inviteId}", s.requireUser(s.handleRevokeShareInvite))
+	mux.HandleFunc("DELETE /api/moodles/{id}/shares/{userId}", s.requireUser(s.handleRevokeMoodleShare))
+	mux.HandleFunc("DELETE /api/moodles/{id}/leave", s.requireUser(s.handleLeaveMoodleShare))
+	mux.HandleFunc("POST /api/shares/accept", s.requireUser(s.limitUser(s.shareLimit, s.handleAcceptShare)))
 
 	mux.HandleFunc("POST /api/warm", s.requireUser(s.limitUser(s.warmLimit, s.handleWarm)))
 	mux.HandleFunc("POST /api/attendance/mark", s.requireUser(s.limitUser(s.markLimit, s.handleMark)))
@@ -184,17 +211,24 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 				"GET    /moodlemark.apk",
 				"GET    /moodlemark.apk.sha256",
 				"GET    /api/apk/info",
+				"GET    /share/{token}",
 				"POST   /api/auth/register {email,password} -> {token,expires_in,user}",
 				"POST   /api/auth/login {email,password} -> {token,expires_in,user}",
 				"POST   /api/auth/logout -> 204",
 				"GET    /api/moodles -> {moodles:[...]}",
 				"POST   /api/moodles {url,name?,moodle_email?,moodle_password?,auth_mode?,cookies?,skip_verify?}",
-				"PUT    /api/moodles/{id} {name?,moodle_email?,moodle_password?,skip_verify?}",
+				"PUT    /api/moodles/{id} {name?,alias?,moodle_email?,moodle_password?,auto_mark?,skip_verify?}",
 				"DELETE /api/moodles/{id} -> 204",
 				"POST   /api/moodles/{id}/session {cookies,name?,moodle_email?} -> moodle",
 				"DELETE /api/moodles/{id}/session -> 204",
+				"GET    /api/moodles/{id}/shares -> {shares:[...],invites:[...]}",
+				"POST   /api/moodles/{id}/shares/invites -> {id,token,share_url,deep_link,expires_at}",
+				"DELETE /api/moodles/{id}/shares/invites/{inviteId} -> 204",
+				"DELETE /api/moodles/{id}/shares/{userId} -> 204",
+				"DELETE /api/moodles/{id}/leave -> 204",
+				"POST   /api/shares/accept {token,alias?} -> moodle",
 				"POST   /api/warm {moodle_id?,moodle_url?} -> {warmed:[...]}",
-				"POST   /api/attendance/mark {link,moodle_id?} -> SSE stream (step + result)",
+				"POST   /api/attendance/mark {link,moodle_id?} -> SSE stream (step + account_result? + result)",
 				"GET    /api/attendance/history?limit=20 -> {marks:[...]}",
 			},
 		})
@@ -203,8 +237,12 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 	publicURL, host := s.derivePublicURL(r)
 	apk, ok := s.getAPKInfo()
+	displayVer := s.cfg.Version
+	if ok && apk.versionName != "" {
+		displayVer = apk.versionName
+	}
 	data := landingPageData{
-		Version:      s.cfg.Version,
+		Version:      displayVer,
 		PublicURL:    publicURL,
 		Host:         host,
 		RepoURL:      s.cfg.RepoURL,
@@ -252,8 +290,8 @@ func (s *Server) resolveAPKPath() string {
 	return s.cfg.APKPath
 }
 
-// getAPKInfo returns cached stat + SHA-256 metadata for the APK, re-hashing
-// only when the file path, size, or modTime changes.
+// getAPKInfo returns cached stat, SHA-256, and parsed AndroidManifest version
+// metadata for the APK, re-reading only when path, size, or modTime changes.
 func (s *Server) getAPKInfo() (cachedAPK, bool) {
 	p := s.resolveAPKPath()
 	st, err := os.Stat(p)
@@ -280,11 +318,21 @@ func (s *Server) getAPKInfo() (cachedAPK, bool) {
 		return cachedAPK{}, false
 	}
 	sumHex := hex.EncodeToString(h.Sum(nil))
+
+	var verCode int
+	var verName string
+	if meta, merr := ParseAPKManifest(p); merr == nil {
+		verCode = meta.VersionCode
+		verName = meta.VersionName
+	}
+
 	c := cachedAPK{
-		path:      p,
-		size:      st.Size(),
-		modTime:   st.ModTime(),
-		sha256Hex: sumHex,
+		path:        p,
+		size:        st.Size(),
+		modTime:     st.ModTime(),
+		sha256Hex:   sumHex,
+		versionCode: verCode,
+		versionName: verName,
 	}
 	s.apkMu.Lock()
 	s.apkCache = c
@@ -323,18 +371,53 @@ func (s *Server) handleAPKSHA256(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleAPKInfo(w http.ResponseWriter, _ *http.Request) {
+	pol := s.getEffectiveUpdatePolicy()
 	apk, ok := s.getAPKInfo()
 	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"available": false, "version": s.cfg.Version})
+		verName := s.cfg.Version
+		if pol.VersionName != "" {
+			verName = pol.VersionName
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available":        false,
+			"version":          verName,
+			"version_name":     verName,
+			"version_code":     0,
+			"min_version_code": pol.MinVersionCode,
+			"release_notes":    pol.ReleaseNotes,
+		})
 		return
 	}
+
+	verCode := apk.versionCode
+	if verCode <= 0 {
+		verCode = s.cfg.VersionCode
+	}
+	if pol.VersionCode > 0 {
+		verCode = pol.VersionCode
+	}
+
+	verName := apk.versionName
+	if verName == "" {
+		verName = s.cfg.Version
+	}
+	if pol.VersionName != "" {
+		verName = pol.VersionName
+	}
+
+	w.Header().Set("Cache-Control", "no-cache")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"available":  true,
-		"filename":   "MoodleMark.apk",
-		"version":    s.cfg.Version,
-		"size_bytes": apk.size,
-		"size_human": formatMB(apk.size),
-		"sha256":     apk.sha256Hex,
-		"updated_at": apk.modTime.UTC().Format(time.RFC3339),
+		"available":        true,
+		"filename":         "MoodleMark.apk",
+		"version":          verName,
+		"version_name":     verName,
+		"version_code":     verCode,
+		"min_version_code": pol.MinVersionCode,
+		"release_notes":    pol.ReleaseNotes,
+		"download_url":     "/moodlemark.apk",
+		"size_bytes":       apk.size,
+		"size_human":       formatMB(apk.size),
+		"sha256":           apk.sha256Hex,
+		"updated_at":       apk.modTime.UTC().Format(time.RFC3339),
 	})
 }

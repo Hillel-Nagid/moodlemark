@@ -13,6 +13,7 @@ object Prefs {
     private const val KEY_EMAIL = "email"
     private const val KEY_SELECTED_MOODLE_ID = "selected_moodle_id"
     private const val KEY_PENDING_SHARE_LINK = "pending_share_link"
+    private const val KEY_PENDING_SHARE_INVITE = "pending_share_invite"
     private const val KEY_NOTIF_BANNER_DISMISSED = "notif_banner_dismissed"
 
     private fun prefs(ctx: Context): SharedPreferences =
@@ -49,6 +50,12 @@ object Prefs {
 
     fun setPendingShareLink(ctx: Context, link: String?) {
         prefs(ctx).edit().putString(KEY_PENDING_SHARE_LINK, link).apply()
+    }
+
+    fun pendingShareInvite(ctx: Context): String? = prefs(ctx).getString(KEY_PENDING_SHARE_INVITE, null)
+
+    fun setPendingShareInvite(ctx: Context, token: String?) {
+        prefs(ctx).edit().putString(KEY_PENDING_SHARE_INVITE, token).apply()
     }
 
     fun isNotifBannerDismissed(ctx: Context): Boolean =

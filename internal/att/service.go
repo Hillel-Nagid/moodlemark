@@ -1,5 +1,5 @@
 // Package att orchestrates Moodle connection verification, session warming,
-// attendance link marking, and persistent attendance history.
+// attendance link marking (single and multi-account), and persistent history.
 package att
 
 import (
@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"moodlemark/internal/config"
@@ -28,6 +29,7 @@ const (
 const (
 	CodeConfirmed             = "confirmed"
 	CodeAlreadyMarked         = "already_marked"
+	CodePartialConfirmed      = "partial_confirmed"
 	CodeWindowExpired         = "window_expired"
 	CodeBadCredentials        = "bad_credentials"
 	CodeMFARequired           = "mfa_required"
@@ -35,6 +37,7 @@ const (
 	CodeBrowserSignInRequired = "browser_signin_required"
 	CodePasswordRequired      = "password_required"
 	CodeMoodleNotConfigured   = "moodle_not_configured"
+	CodeAutoMarkDisabled      = "auto_mark_disabled"
 	CodeMoodleUnreachable     = "moodle_unreachable"
 	CodeUnconfirmedPage       = "unconfirmed_page"
 	CodeInvalidLink           = "invalid_link"
@@ -49,25 +52,32 @@ const (
 
 // StepEvent is emitted over SSE ("event: step") during marking.
 type StepEvent struct {
-	Step   string `json:"step"`
-	Detail string `json:"detail"`
+	Step       string `json:"step"`
+	Detail     string `json:"detail"`
+	MoodleID   int64  `json:"moodle_id,omitempty"`
+	MoodleName string `json:"moodle_name,omitempty"`
 }
 
 // Result is the final SSE "event: result" payload and persisted mark summary.
+// When multiple accounts are marked in one request, Results holds each
+// individual account's outcome in deterministic order.
 type Result struct {
-	ID         int64  `json:"id"`
-	MoodleID   int64  `json:"moodle_id"`
-	MoodleName string `json:"moodle_name"`
-	Status     string `json:"status"` // confirmed|timeout|failed
-	Code       string `json:"code"`
-	Method     string `json:"method"` // auto|form|already|""
-	Detail     string `json:"detail"`
-	DurationMS int64  `json:"duration_ms"`
-	CreatedAt  string `json:"created_at"`
+	ID               int64    `json:"id"`
+	MoodleID         int64    `json:"moodle_id"`
+	MoodleName       string   `json:"moodle_name"`
+	Status           string   `json:"status"` // confirmed|timeout|failed
+	Code             string   `json:"code"`
+	Method           string   `json:"method"` // auto|form|already|""
+	Detail           string   `json:"detail"`
+	DurationMS       int64    `json:"duration_ms"`
+	CreatedAt        string   `json:"created_at"`
+	TriggeredByEmail string   `json:"triggered_by_email,omitempty"`
+	TriggeredBySelf  bool     `json:"triggered_by_self,omitempty"`
+	Results          []Result `json:"results,omitempty"`
 }
 
-// MoodleView is the user-scoped Moodle JSON representation enriched with live
-// session readiness.
+// MoodleView is the user-scoped or shared Moodle JSON representation enriched
+// with live session readiness and sharing metadata.
 type MoodleView struct {
 	ID              int64  `json:"id"`
 	URL             string `json:"url"`
@@ -79,6 +89,11 @@ type MoodleView struct {
 	WarmedAt        string `json:"warmed_at"`
 	LastError       string `json:"last_error"`
 	LastErrorCode   string `json:"last_error_code"`
+	IsOwner         bool   `json:"is_owner"`
+	OwnerEmail      string `json:"owner_email,omitempty"`
+	Alias           string `json:"alias,omitempty"`
+	AutoMark        bool   `json:"auto_mark"`
+	ShareCount      int    `json:"share_count"`
 }
 
 // WarmOutcome describes the result of warming one Moodle connection.
@@ -95,6 +110,7 @@ type WarmOutcome struct {
 }
 
 type Emitter func(StepEvent)
+type AccountResultEmitter func(Result)
 
 type Service struct {
 	cfg      config.Config
@@ -171,19 +187,51 @@ func (s *Service) EncryptCookies(cookies []moodle.StoredCookie) ([]byte, error) 
 	return store.Encrypt(s.key, raw)
 }
 
-func (s *Service) PutVerifiedSession(userID, moodleID int64, sess *moodle.Session) {
-	s.sessions.Put(sessions.Key{MoodleID: moodleID, UserID: userID}, sess)
+func (s *Service) PutVerifiedSession(ownerUserID, moodleID int64, sess *moodle.Session) {
+	s.sessions.Put(sessions.Key{MoodleID: moodleID, UserID: ownerUserID}, sess)
 }
 
-func (s *Service) InvalidateSession(userID, moodleID int64) {
-	s.sessions.Invalidate(sessions.Key{MoodleID: moodleID, UserID: userID})
+func (s *Service) InvalidateSession(ownerUserID, moodleID int64) {
+	s.sessions.Invalidate(sessions.Key{MoodleID: moodleID, UserID: ownerUserID})
 }
 
 func (s *Service) InvalidateUser(userID int64) {
 	s.sessions.InvalidateUser(userID)
 }
 
+// InvalidateUnsharedUser evicts cached sessions for a logging-out user's own
+// unshared Moodles, keeping shared Moodle sessions warm for linked recipients.
+func (s *Service) InvalidateUnsharedUser(userID int64) {
+	ms, err := s.store.ListUserMoodles(userID)
+	if err != nil {
+		s.sessions.InvalidateUser(userID)
+		return
+	}
+	for i := range ms {
+		shared, err := s.store.HasActiveShares(ms[i].ID)
+		if err != nil || !shared {
+			s.sessions.Invalidate(sessions.Key{MoodleID: ms[i].ID, UserID: ms[i].UserID})
+		}
+	}
+}
+
 func (s *Service) MoodleView(m *store.UserMoodle) MoodleView {
+	a := &store.AccessibleMoodle{
+		Moodle:   *m,
+		IsOwner:  true,
+		AutoMark: m.AutoMark,
+	}
+	if u, err := s.store.UserByID(m.UserID); err == nil && u != nil {
+		a.OwnerEmail = u.Email
+	}
+	if shares, _, err := s.store.ListMoodleShares(m.UserID, m.ID); err == nil {
+		a.ShareCount = len(shares)
+	}
+	return s.AccessibleMoodleView(a)
+}
+
+func (s *Service) AccessibleMoodleView(a *store.AccessibleMoodle) MoodleView {
+	m := &a.Moodle
 	st := s.sessions.Status(sessions.Key{MoodleID: m.ID, UserID: m.UserID})
 	warmedAt := ""
 	if !st.WarmedAt.IsZero() {
@@ -196,7 +244,7 @@ func (s *Service) MoodleView(m *store.UserMoodle) MoodleView {
 	return MoodleView{
 		ID:              m.ID,
 		URL:             m.URL,
-		Name:            m.Name,
+		Name:            a.DisplayName(),
 		MoodleEmail:     m.MoodleEmail,
 		AuthMode:        authMode,
 		HasSavedSession: len(m.CookiesEnc) > 0,
@@ -204,6 +252,11 @@ func (s *Service) MoodleView(m *store.UserMoodle) MoodleView {
 		WarmedAt:        warmedAt,
 		LastError:       st.LastError,
 		LastErrorCode:   st.LastErrorCode,
+		IsOwner:         a.IsOwner,
+		OwnerEmail:      a.OwnerEmail,
+		Alias:           a.Alias,
+		AutoMark:        a.AutoMark,
+		ShareCount:      a.ShareCount,
 	}
 }
 
@@ -225,13 +278,22 @@ func (s *Service) getSession(ctx context.Context, m *store.UserMoodle) (*session
 	})
 }
 
-// WarmOne warms a single user-scoped Moodle connection.
+// WarmOne warms a single Moodle connection.
 func (s *Service) WarmOne(ctx context.Context, m *store.UserMoodle) WarmOutcome {
+	return s.warmWithDisplayName(ctx, m, m.Name)
+}
+
+// WarmAccessible warms an owned or shared Moodle connection using the caller's display name.
+func (s *Service) WarmAccessible(ctx context.Context, a *store.AccessibleMoodle) WarmOutcome {
+	return s.warmWithDisplayName(ctx, &a.Moodle, a.DisplayName())
+}
+
+func (s *Service) warmWithDisplayName(ctx context.Context, m *store.UserMoodle, displayName string) WarmOutcome {
 	start := time.Now()
 	out := WarmOutcome{
 		ID:           m.ID,
 		URL:          m.URL,
-		Name:         m.Name,
+		Name:         displayName,
 		SessionState: sessions.ReadinessNone,
 	}
 	key := sessions.Key{MoodleID: m.ID, UserID: m.UserID}
@@ -265,9 +327,9 @@ func (s *Service) WarmOne(ctx context.Context, m *store.UserMoodle) WarmOutcome 
 	return out
 }
 
-// WarmAll warms every Moodle connection belonging to u.
+// WarmAll warms every owned and shared Moodle connection accessible to u.
 func (s *Service) WarmAll(ctx context.Context, u *store.User) ([]WarmOutcome, error) {
-	ms, err := s.store.ListUserMoodles(u.ID)
+	ms, err := s.store.ListAccessibleMoodles(u.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -276,63 +338,60 @@ func (s *Service) WarmAll(ctx context.Context, u *store.User) ([]WarmOutcome, er
 	}
 	out := make([]WarmOutcome, 0, len(ms))
 	for i := range ms {
-		out = append(out, s.WarmOne(ctx, &ms[i]))
+		out = append(out, s.WarmAccessible(ctx, &ms[i]))
 	}
 	return out, nil
 }
 
-// Mark opens link with the warmest available session, submits a manual
-// attendance form if needed, verifies ground-truth confirmation, and ALWAYS
-// persists the outcome to attendance_marks.
+// Mark opens link with the warmest available session(s), submits manual
+// attendance forms if needed, verifies ground-truth confirmation, and ALWAYS
+// persists every outcome to attendance_marks.
 func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID int64, emit Emitter) Result {
+	return s.MarkWithCallbacks(ctx, u, link, moodleID, emit, nil)
+}
+
+// MarkWithCallbacks marks one explicit Moodle (when moodleID > 0) or all
+// matching accessible Moodles with auto_mark enabled in parallel.
+func (s *Service) MarkWithCallbacks(
+	ctx context.Context,
+	u *store.User,
+	link string,
+	moodleID int64,
+	emit Emitter,
+	emitAccount AccountResultEmitter,
+) Result {
 	start := time.Now()
 	if emit == nil {
 		emit = func(StepEvent) {}
 	}
 
-	var matched *store.UserMoodle
-	persist := func(status, code, method, detail string) Result {
-		var mid int64
-		var mname string
-		if matched != nil {
-			mid = matched.ID
-			mname = matched.Name
-		}
+	persistUnmatched := func(status, code, detail string) Result {
 		dur := time.Since(start).Milliseconds()
 		rec := &store.AttendanceMark{
-			UserID:     u.ID,
-			MoodleID:   mid,
-			MoodleName: mname,
-			Link:       link,
-			Status:     status,
-			Code:       code,
-			Method:     method,
-			Detail:     detail,
-			DurationMS: dur,
+			UserID:            u.ID,
+			TriggeredByUserID: u.ID,
+			MoodleID:          0,
+			MoodleName:        "",
+			Link:              link,
+			Status:            status,
+			Code:              code,
+			Method:            "",
+			Detail:            detail,
+			DurationMS:        dur,
 		}
 		saved, err := s.store.InsertAttendanceMark(rec)
 		if err != nil {
 			slog.Error("persist attendance mark failed",
-				"user_id", u.ID, "moodle_id", mid, "status", status, "code", code, "err", err)
-		}
-		if status == StatusConfirmed {
-			slog.Info("attendance mark completed",
-				"user_id", u.ID, "moodle_id", mid, "moodle_name", mname,
-				"status", status, "code", code, "method", method, "dur_ms", dur)
-		} else {
-			slog.Warn("attendance mark did not confirm",
-				"user_id", u.ID, "moodle_id", mid, "moodle_name", mname,
-				"status", status, "code", code, "method", method, "detail", detail, "dur_ms", dur)
+				"user_id", u.ID, "status", status, "code", code, "err", err)
 		}
 		res := Result{
-			MoodleID:   mid,
-			MoodleName: mname,
-			Status:     status,
-			Code:       code,
-			Method:     method,
-			Detail:     detail,
-			DurationMS: dur,
-			CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+			Status:           status,
+			Code:             code,
+			Detail:           detail,
+			DurationMS:       dur,
+			CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+			TriggeredByEmail: u.Email,
+			TriggeredBySelf:  true,
 		}
 		if err == nil && saved != nil {
 			res.ID = saved.ID
@@ -348,87 +407,282 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 			msg = "The scanned link is not a valid Moodle URL."
 		}
 		emit(StepEvent{Step: "validate", Detail: msg})
-		return persist(StatusFailed, code, "", msg)
+		return persistUnmatched(StatusFailed, code, msg)
 	}
 
-	var err error
+	var targets []store.AccessibleMoodle
 	if moodleID > 0 {
-		matched, err = s.store.UserMoodleByID(u.ID, moodleID)
+		a, err := s.store.AccessibleMoodleByID(u.ID, moodleID)
+		if err != nil {
+			slog.Warn("mark: explicit moodle id not accessible",
+				"user_id", u.ID, "moodle_id", moodleID, "err", err)
+			msg := "This link does not match any of your connected Moodle accounts."
+			emit(StepEvent{Step: "resolve", Detail: msg})
+			return persistUnmatched(StatusFailed, CodeMoodleNotConfigured, msg)
+		}
+		targets = []store.AccessibleMoodle{*a}
 	} else {
-		matched, err = s.store.MatchUserMoodle(u.ID, link)
+		matched, err := s.store.MatchAccessibleMoodles(u.ID, link)
+		if err != nil {
+			slog.Warn("mark: link did not match any accessible moodle",
+				"user_id", u.ID, "err", err)
+			msg := "This link does not match any of your connected Moodle accounts."
+			emit(StepEvent{Step: "resolve", Detail: msg})
+			return persistUnmatched(StatusFailed, CodeMoodleNotConfigured, msg)
+		}
+		for i := range matched {
+			if matched[i].AutoMark {
+				targets = append(targets, matched[i])
+			}
+		}
+		if len(targets) == 0 {
+			msg := "Auto-mark is turned off for all Moodle accounts matching this link."
+			emit(StepEvent{Step: "resolve", Detail: msg})
+			return persistUnmatched(StatusFailed, CodeAutoMarkDisabled, msg)
+		}
 	}
-	if err != nil {
-		slog.Warn("mark: link did not match any connected moodle",
-			"user_id", u.ID, "moodle_id", moodleID, "err", err)
-		msg := "This link does not match any of your connected Moodle accounts."
-		emit(StepEvent{Step: "resolve", Detail: msg})
-		return persist(StatusFailed, CodeMoodleNotConfigured, "", msg)
+
+	if len(targets) == 1 {
+		res := s.markOne(ctx, u, &targets[0], link, emit)
+		if emitAccount != nil {
+			emitAccount(res)
+		}
+		return res
 	}
-	emit(StepEvent{Step: "resolve", Detail: fmt.Sprintf("Matched %s.", matched.Name)})
+
+	// Multiple matching auto-mark accounts: run concurrently so short QR windows don't expire.
+	emit(StepEvent{
+		Step:   "resolve",
+		Detail: fmt.Sprintf("Marking %d Moodle accounts in parallel…", len(targets)),
+	})
+
+	results := make([]Result, len(targets))
+	var emitMu sync.Mutex
+	var wg sync.WaitGroup
+	for i := range targets {
+		wg.Add(1)
+		go func(idx int, target store.AccessibleMoodle) {
+			defer wg.Done()
+			dispName := target.DisplayName()
+			res := s.markOne(ctx, u, &target, link, func(e StepEvent) {
+				e.MoodleID = target.Moodle.ID
+				e.MoodleName = dispName
+				emitMu.Lock()
+				emit(e)
+				emitMu.Unlock()
+			})
+			results[idx] = res
+			if emitAccount != nil {
+				emitMu.Lock()
+				emitAccount(res)
+				emitMu.Unlock()
+			}
+		}(i, targets[i])
+	}
+	wg.Wait()
+
+	return aggregateResults(results, time.Since(start).Milliseconds(), u.Email)
+}
+
+func aggregateResults(results []Result, totalDurationMS int64, callerEmail string) Result {
+	total := len(results)
+	confirmed := 0
+	already := 0
+	timedOut := 0
+	var failedParts []string
+
+	for _, r := range results {
+		if r.Status == StatusConfirmed {
+			confirmed++
+			if r.Code == CodeAlreadyMarked {
+				already++
+			}
+		} else {
+			if r.Status == StatusTimeout {
+				timedOut++
+			}
+			label := r.MoodleName
+			if label == "" {
+				label = fmt.Sprintf("Moodle #%d", r.MoodleID)
+			}
+			failedParts = append(failedParts, fmt.Sprintf("%s: %s", label, r.Detail))
+		}
+	}
+
+	agg := Result{
+		DurationMS:       totalDurationMS,
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+		TriggeredByEmail: callerEmail,
+		TriggeredBySelf:  true,
+		Results:          results,
+	}
+	if total > 0 {
+		agg.ID = results[0].ID
+		agg.MoodleID = results[0].MoodleID
+		agg.MoodleName = fmt.Sprintf("%d accounts", total)
+	}
+
+	switch {
+	case confirmed == total:
+		agg.Status = StatusConfirmed
+		if already == total {
+			agg.Code = CodeAlreadyMarked
+			agg.Method = MethodAlready
+			agg.Detail = fmt.Sprintf("Attendance was already recorded for all %d accounts.", total)
+		} else {
+			agg.Code = CodeConfirmed
+			agg.Method = MethodAuto
+			agg.Detail = fmt.Sprintf("Attendance confirmed for all %d accounts.", total)
+		}
+	case confirmed > 0:
+		agg.Status = StatusFailed
+		agg.Code = CodePartialConfirmed
+		agg.Detail = fmt.Sprintf("Confirmed %d of %d accounts. %s", confirmed, total, strings.Join(failedParts, " · "))
+	case timedOut == total:
+		agg.Status = StatusTimeout
+		agg.Code = CodeWindowExpired
+		agg.Detail = fmt.Sprintf("The attendance window expired for all %d accounts.", total)
+	default:
+		agg.Status = StatusFailed
+		if len(results) > 0 {
+			agg.Code = results[0].Code
+		}
+		if agg.Code == "" {
+			agg.Code = CodeUnconfirmedPage
+		}
+		agg.Detail = fmt.Sprintf("Could not mark any of %d accounts. %s", total, strings.Join(failedParts, " · "))
+	}
+	return agg
+}
+
+func (s *Service) markOne(
+	ctx context.Context,
+	caller *store.User,
+	target *store.AccessibleMoodle,
+	link string,
+	emit Emitter,
+) Result {
+	start := time.Now()
+	matched := &target.Moodle
+	displayName := target.DisplayName()
+
+	persist := func(status, code, method, detail string) Result {
+		dur := time.Since(start).Milliseconds()
+		rec := &store.AttendanceMark{
+			UserID:            matched.UserID, // canonical Moodle owner
+			TriggeredByUserID: caller.ID,      // MoodleMark user who triggered the mark
+			MoodleID:          matched.ID,
+			MoodleName:        matched.Name,
+			Link:              link,
+			Status:            status,
+			Code:              code,
+			Method:            method,
+			Detail:            detail,
+			DurationMS:        dur,
+		}
+		saved, err := s.store.InsertAttendanceMark(rec)
+		if err != nil {
+			slog.Error("persist attendance mark failed",
+				"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID,
+				"status", status, "code", code, "err", err)
+		}
+		if status == StatusConfirmed {
+			slog.Info("attendance mark completed",
+				"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID,
+				"moodle_name", matched.Name, "status", status, "code", code, "method", method, "dur_ms", dur)
+		} else {
+			slog.Warn("attendance mark did not confirm",
+				"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID,
+				"moodle_name", matched.Name, "status", status, "code", code, "method", method, "detail", detail, "dur_ms", dur)
+		}
+		res := Result{
+			MoodleID:         matched.ID,
+			MoodleName:       displayName,
+			Status:           status,
+			Code:             code,
+			Method:           method,
+			Detail:           detail,
+			DurationMS:       dur,
+			CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+			TriggeredByEmail: caller.Email,
+			TriggeredBySelf:  true,
+		}
+		if err == nil && saved != nil {
+			res.ID = saved.ID
+			res.CreatedAt = saved.CreatedAt
+		}
+		return res
+	}
+
+	emitStep := func(step, detail string) {
+		emit(StepEvent{Step: step, Detail: detail, MoodleID: matched.ID, MoodleName: displayName})
+	}
+
+	emitStep("resolve", fmt.Sprintf("Matched %s.", displayName))
 
 	if matched.AuthMode != store.AuthModeBrowser && len(matched.PasswordEnc) > 0 {
 		if _, err := s.decryptPassword(matched); err != nil {
 			slog.Error("mark: decrypt moodle password failed",
-				"user_id", u.ID, "moodle_id", matched.ID, "err", err)
+				"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID, "err", err)
 			msg := "Stored Moodle credentials could not be decrypted; please update your login."
-			emit(StepEvent{Step: "session", Detail: msg})
+			emitStep("session", msg)
 			return persist(StatusFailed, CodeBadCredentials, "", msg)
 		}
 	}
 
-	key := sessions.Key{MoodleID: matched.ID, UserID: u.ID}
-	emit(StepEvent{Step: "session", Detail: "Checking Moodle session…"})
+	key := sessions.Key{MoodleID: matched.ID, UserID: matched.UserID}
+	emitStep("session", "Checking Moodle session…")
 	res, err := s.getSession(ctx, matched)
 	if err != nil {
 		code, msg := ClassifyLoginError(err)
 		slog.Warn("mark: session acquisition failed",
-			"user_id", u.ID, "moodle_id", matched.ID, "auth_mode", matched.AuthMode,
-			"code", code, "err", err)
+			"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID,
+			"auth_mode", matched.AuthMode, "code", code, "err", err)
 		s.sessions.SetError(key, code, msg)
-		emit(StepEvent{Step: "session", Detail: msg})
+		emitStep("session", msg)
 		return persist(StatusFailed, code, "", msg)
 	}
 	switch res.State {
 	case sessions.StateWarm:
-		emit(StepEvent{Step: "session", Detail: "Using ready Moodle session."})
+		emitStep("session", "Using ready Moodle session.")
 	case sessions.StateRewarmed:
-		emit(StepEvent{Step: "session", Detail: "Session verified."})
+		emitStep("session", "Session verified.")
 	default:
-		emit(StepEvent{Step: "session", Detail: "Signed into Moodle."})
+		emitStep("session", "Signed into Moodle.")
 	}
 
 	sess := res.Session
 	reloggedIn := false
 
 	for {
-		emit(StepEvent{Step: "open", Detail: "Opening attendance link…"})
+		emitStep("open", "Opening attendance link…")
 		octx, cancel := context.WithTimeout(ctx, s.cfg.OpenTimeout)
 		resp, err := openWithRetry(octx, sess, link)
 		cancel()
 		if err != nil {
 			code, msg := classifyNetworkError(err, "Could not open the attendance link.")
 			slog.Warn("mark: open attendance link failed",
-				"user_id", u.ID, "moodle_id", matched.ID, "code", code, "err", err)
-			emit(StepEvent{Step: "open", Detail: msg})
+				"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID, "code", code, "err", err)
+			emitStep("open", msg)
 			return persist(StatusFailed, code, "", msg)
 		}
 
 		a := moodle.Analyze(resp.FinalURL, resp.Body)
 		switch {
 		case a.AlreadyMarked:
-			emit(StepEvent{Step: "verify", Detail: a.Summary})
+			emitStep("verify", a.Summary)
 			return persist(StatusConfirmed, CodeAlreadyMarked, MethodAlready, "Your attendance was already recorded.")
 
 		case a.Success:
-			emit(StepEvent{Step: "verify", Detail: a.Summary})
+			emitStep("verify", a.Summary)
 			return persist(StatusConfirmed, CodeConfirmed, MethodAuto, "Attendance confirmed on Moodle.")
 
 		case a.Timeout:
-			emit(StepEvent{Step: "verify", Detail: a.Summary})
+			emitStep("verify", a.Summary)
 			return persist(StatusTimeout, CodeWindowExpired, "", "The attendance window has expired.")
 
 		case a.PasswordRequired:
-			emit(StepEvent{Step: "verify", Detail: a.Summary})
+			emitStep("verify", a.Summary)
 			return persist(StatusFailed, CodePasswordRequired, "", "This attendance session requires a student password set by the instructor.")
 
 		case a.NeedsLogin:
@@ -439,63 +693,63 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 					code = CodeBrowserSignInRequired
 					msg = "Your browser Moodle session expired. Sign in again with browser."
 				}
-				emit(StepEvent{Step: "verify", Detail: msg})
+				emitStep("verify", msg)
 				return persist(StatusFailed, code, "", msg)
 			}
 			reloggedIn = true
-			emit(StepEvent{Step: "reauth", Detail: "Moodle session expired; signing in again…"})
+			emitStep("reauth", "Moodle session expired; signing in again…")
 			s.sessions.Invalidate(key)
 			rl, err := s.getSession(ctx, matched)
 			if err != nil {
 				code, msg := ClassifyLoginError(err)
 				slog.Warn("mark: reauth failed",
-					"user_id", u.ID, "moodle_id", matched.ID, "auth_mode", matched.AuthMode,
-					"code", code, "err", err)
+					"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID,
+					"auth_mode", matched.AuthMode, "code", code, "err", err)
 				s.sessions.SetError(key, code, msg)
-				emit(StepEvent{Step: "reauth", Detail: msg})
+				emitStep("reauth", msg)
 				return persist(StatusFailed, code, "", msg)
 			}
 			sess = rl.Session
 			continue
 
 		case a.Form != nil:
-			emit(StepEvent{Step: "form", Detail: "Submitting manual attendance form…"})
+			emitStep("form", "Submitting manual attendance form…")
 			sctx, cancel := context.WithTimeout(ctx, s.cfg.SubmitTimeout)
 			sub, err := submitWithRetry(sctx, sess, resp.FinalURL, a.Form)
 			cancel()
 			if err != nil {
 				code, msg := classifyNetworkError(err, "Could not submit the attendance form.")
 				slog.Warn("mark: submit manual attendance form failed",
-					"user_id", u.ID, "moodle_id", matched.ID, "code", code, "err", err)
-				emit(StepEvent{Step: "form", Detail: msg})
+					"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID, "code", code, "err", err)
+				emitStep("form", msg)
 				return persist(StatusFailed, code, "", msg)
 			}
 			sa := moodle.Analyze(sub.FinalURL, sub.Body)
 			switch {
 			case sa.AlreadyMarked:
-				emit(StepEvent{Step: "verify", Detail: sa.Summary})
+				emitStep("verify", sa.Summary)
 				return persist(StatusConfirmed, CodeAlreadyMarked, MethodAlready, "Your attendance was already recorded.")
 			case sa.Success:
-				emit(StepEvent{Step: "verify", Detail: sa.Summary})
+				emitStep("verify", sa.Summary)
 				return persist(StatusConfirmed, CodeConfirmed, MethodForm, "Attendance confirmed after submitting the attendance form.")
 			case sa.Timeout:
-				emit(StepEvent{Step: "verify", Detail: sa.Summary})
+				emitStep("verify", sa.Summary)
 				return persist(StatusTimeout, CodeWindowExpired, "", "The attendance window has expired.")
 			case sa.PasswordRequired:
-				emit(StepEvent{Step: "verify", Detail: sa.Summary})
+				emitStep("verify", sa.Summary)
 				return persist(StatusFailed, CodePasswordRequired, "", "This attendance session requires a student password set by the instructor.")
 			case sa.NeedsLogin && !reloggedIn:
 				reloggedIn = true
-				emit(StepEvent{Step: "reauth", Detail: "Moodle session expired during submit; signing in again…"})
+				emitStep("reauth", "Moodle session expired during submit; signing in again…")
 				s.sessions.Invalidate(key)
 				rl, err := s.getSession(ctx, matched)
 				if err != nil {
 					code, msg := ClassifyLoginError(err)
 					slog.Warn("mark: reauth during submit failed",
-						"user_id", u.ID, "moodle_id", matched.ID, "auth_mode", matched.AuthMode,
-						"code", code, "err", err)
+						"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID,
+						"auth_mode", matched.AuthMode, "code", code, "err", err)
 					s.sessions.SetError(key, code, msg)
-					emit(StepEvent{Step: "reauth", Detail: msg})
+					emitStep("reauth", msg)
 					return persist(StatusFailed, code, "", msg)
 				}
 				sess = rl.Session
@@ -503,16 +757,18 @@ func (s *Service) Mark(ctx context.Context, u *store.User, link string, moodleID
 			default:
 				msg := unconfirmedDetail(sub.Body)
 				slog.Warn("mark: unconfirmed page after form submit",
-					"user_id", u.ID, "moodle_id", matched.ID, "http_status", sub.StatusCode, "detail", msg)
-				emit(StepEvent{Step: "verify", Detail: msg})
+					"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID,
+					"http_status", sub.StatusCode, "detail", msg)
+				emitStep("verify", msg)
 				return persist(StatusFailed, CodeUnconfirmedPage, "", msg)
 			}
 
 		default:
 			msg := unconfirmedDetail(resp.Body)
 			slog.Warn("mark: unconfirmed page after open",
-				"user_id", u.ID, "moodle_id", matched.ID, "http_status", resp.StatusCode, "detail", msg)
-			emit(StepEvent{Step: "verify", Detail: msg})
+				"caller_id", caller.ID, "owner_id", matched.UserID, "moodle_id", matched.ID,
+				"http_status", resp.StatusCode, "detail", msg)
+			emitStep("verify", msg)
 			return persist(StatusFailed, CodeUnconfirmedPage, "", msg)
 		}
 	}
@@ -555,7 +811,7 @@ func (s *Service) persistCookies(m *store.UserMoodle, cookies []moodle.StoredCoo
 			"user_id", m.UserID, "moodle_id", m.ID, "err", err)
 		return
 	}
-	if err := s.store.UpdateUserMoodleCookies(m.UserID, m.ID, enc); err != nil {
+	if err := s.store.UpdateMoodleCookiesByID(m.ID, enc); err != nil {
 		slog.Error("persist updated moodle cookies failed",
 			"user_id", m.UserID, "moodle_id", m.ID, "err", err)
 	}

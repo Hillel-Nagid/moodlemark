@@ -85,6 +85,7 @@ func main() {
 
 func pruneTokensLoop(ctx context.Context, st *store.Store) {
 	_, _ = st.PruneExpiredTokens()
+	_, _ = st.PruneExpiredShareInvites()
 	t := time.NewTicker(1 * time.Hour)
 	defer t.Stop()
 	for {
@@ -94,6 +95,9 @@ func pruneTokensLoop(ctx context.Context, st *store.Store) {
 		case <-t.C:
 			if n, err := st.PruneExpiredTokens(); err == nil && n > 0 {
 				slog.Info("pruned expired auth tokens", "count", n)
+			}
+			if n, err := st.PruneExpiredShareInvites(); err == nil && n > 0 {
+				slog.Info("pruned expired share invites", "count", n)
 			}
 		}
 	}
